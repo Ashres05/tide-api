@@ -59,11 +59,25 @@ def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
         if want in col_map and col_map[want] != want:
             rename[col_map[want]] = want
     out = df.rename(columns=rename)
-    missing = [c for c in _DEDUPE_COLS + ("proxy_revenue",) if c not in out.columns]
+    grouped: dict[str, list[str]] = {}
+    for c in out.columns:
+        grouped.setdefault(str(c).strip().lower(), []).append(str(c))
+    if any(len(names) > 1 for names in grouped.values()):
+        collapsed = pd.DataFrame(index=out.index)
+        for names in grouped.values():
+            combined = out[names[0]]
+            for n in names[1:]:
+                combined = combined.where(pd.notna(combined), out[n])
+            nonempty = [n for n in names if out[n].notna().any()]
+            collapsed[nonempty[-1] if nonempty else names[0]] = combined
+        out = collapsed
+    keep = list(_DEDUPE_COLS + ("proxy_revenue",))
+    missing = [c for c in keep if c not in out.columns]
     if missing:
         raise KeyError(
             f"ytd_fiscal_revenue_by_label.csv missing columns {missing}; got {list(df.columns)}"
         )
+    out = out[keep].copy()
     out["week_end_date"] = pd.to_datetime(out["week_end_date"], errors="coerce").dt.strftime("%Y-%m-%d")
     out["proxy_revenue"] = pd.to_numeric(out["proxy_revenue"], errors="coerce")
     for col in ("level_1_distributor", "level_2_distributor", "level_3_distributor"):

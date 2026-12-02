@@ -36,6 +36,7 @@ from model.marketshare_labels import (
     MARKET_ANCHOR_LABEL,
     TARGET_LABELS,
 )
+import luminate_year
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ def clear_cache() -> None:
     with _cache_lock:
         _weekly_cache.clear()
         _ytd_cache.clear()
+    luminate_year.clear_cache()
 
 
 def _file_signature(path: Path) -> tuple[int, int]:
@@ -157,13 +159,11 @@ def _load_current_data(csv_path: Path) -> pd.DataFrame:
 
 
 def _resolve_year(df: pd.DataFrame, year: Optional[int]) -> int:
-    """Pick the requested chart-year, defaulting to the latest in the data."""
+    """Pick the requested chart-year from the YEAR column, never calendar today()."""
     if year is not None:
         return int(year)
     if df.empty:
-        # Fall back to calendar year if the file is empty for some reason —
-        # caller will get an empty DataFrame either way.
-        return pd.Timestamp.today().year
+        return luminate_year.latest_year()
     return int(df["Year"].max())
 
 
@@ -230,6 +230,8 @@ def _key(csv_path: Path, year: Optional[int]) -> _CacheKey:
 def weekly_actuals_for_year(
     forecast_year: Optional[int] = None,
     csv_path: Path = DEFAULT_CSV_PATH,
+    *,
+    use_freeze: bool = True,
 ) -> pd.DataFrame:
     """
     Per-week-per-Owner observed marketshare for the given Luminate chart-year
@@ -240,7 +242,22 @@ def weekly_actuals_for_year(
       Total_Market_AE_Volume (float), Active_Share (float, percent points).
 
     Used as the "observed" overlay when stitching engine forecasts.
+    Frozen completed years are not recomputed after the YEAR flip.
     """
+    if use_freeze and forecast_year is not None and luminate_year.is_frozen(int(forecast_year)):
+        frozen = luminate_year.load_frozen_actuals(int(forecast_year))
+        # Prefer dedicated weekly freeze; fall back to reconstructing from YTD file.
+        weekly_frozen = luminate_year.load_frozen_weekly(int(forecast_year))
+        if not weekly_frozen.empty and "Active_Share" in weekly_frozen.columns:
+            cols = [c for c in ("Week Ending Date", "Owner", "Total_Market_AE_Volume", "Active_Share") if c in weekly_frozen.columns]
+            out = weekly_frozen[cols].copy()
+            if "Data_Type" in weekly_frozen.columns:
+                out = weekly_frozen.loc[weekly_frozen["Data_Type"].astype(str) == "Actual", cols].copy()
+            if not out.empty:
+                return out
+        if not frozen.empty and {"Week Ending Date", "Owner", "Total_Market_AE_Volume", "Active_Share"}.issubset(frozen.columns):
+            return frozen[["Week Ending Date", "Owner", "Total_Market_AE_Volume", "Active_Share"]].copy()
+
     key = _key(csv_path, forecast_year)
     with _cache_lock:
         cached = _weekly_cache.get(key)
@@ -259,13 +276,21 @@ def weekly_actuals_for_year(
 def ytd_actuals_for_year(
     forecast_year: Optional[int] = None,
     csv_path: Path = DEFAULT_CSV_PATH,
+    *,
+    use_freeze: bool = True,
 ) -> pd.DataFrame:
     """
     YTD timeline for /v1/marketshare/actuals. Returns the unified_ytd schema
     with Data_Type='Actual' and YTD bands collapsed onto Unified_YTD_Share
     (no uncertainty for observed weeks — bands only widen on forecast rows
-    in get_marketshare_forecasts, never here).
+    in get_marketshare_forecasts, never here). Frozen completed years are
+    served from disk and never re-cumulated after the YEAR flip.
     """
+    if use_freeze and forecast_year is not None and luminate_year.is_frozen(int(forecast_year)):
+        frozen = luminate_year.load_frozen_actuals(int(forecast_year))
+        if not frozen.empty:
+            return frozen.copy()
+
     key = _key(csv_path, forecast_year)
     with _cache_lock:
         cached = _ytd_cache.get(key)

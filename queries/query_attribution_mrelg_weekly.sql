@@ -1,7 +1,8 @@
 -- All-owner weekly US AE by MRELG (no 75k gate, no TARGET_LABELS filter).
 -- Floor {MIN_AE} (production 2500). Window: {MIN_WEEK_END_DATE} .. last
--- complete week. Owner = majority current US ICPN (percent_owned).
--- Atlantic Records / 10K / 300 CASE to Atlantic Music Group (level_3 kept).
+-- complete week. AE stays on daily facts. Owner-of-record prefers
+-- marketshare_weekly_albums for that MRELG x week; ICPN majority-current
+-- is fallback. Atlantic Records rolls to Atlantic Music Group (L3 kept).
 
 WITH weekly_ae AS (
     SELECT
@@ -17,7 +18,10 @@ WITH weekly_ae AS (
     JOIN luminate_prod.extract_s.vw_date_ds da
       ON da.datename = s.report_date
     WHERE s.country_code = 'US'
-      AND m.compilation_type = 'Non Compilation'
+      AND (
+          m.mrelg_id IN ({VA_ALLOW_MRELG})
+          OR m.compilation_type = 'Non Compilation'
+      )
       AND s.report_date >= m.first_sale_date
       AND da.week_end_date >= '{MIN_WEEK_END_DATE}'
       AND da.week_end_date <= DATEADD(DAY, -1, CURRENT_DATE())
@@ -55,6 +59,22 @@ owner_map AS (
         PARTITION BY mrel.mrelg_id
         ORDER BY i.percent_owned DESC NULLS LAST, i.mp_id
     ) = 1
+),
+albums_week AS (
+    SELECT
+        a.mrelg_id,
+        a.week_ending_date,
+        a.level_2_distributor,
+        a.level_3_distributor
+    FROM current_dev.data.marketshare_weekly_albums a
+    WHERE a.country_code = 'US'
+      AND EXISTS (
+          SELECT 1 FROM weekly_ae w WHERE w.mrelg_id = a.mrelg_id
+      )
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY a.mrelg_id, a.week_ending_date
+        ORDER BY a.is_current DESC NULLS LAST, a.album_equivalent DESC NULLS LAST
+    ) = 1
 )
 SELECT
     w.week_end_date AS WEEK_END_DATE,
@@ -63,10 +83,21 @@ SELECT
     w.display_artist AS ARTIST,
     w.first_sale_date AS FIRST_SALE_DATE,
     w.ae AS AE,
-    o.owner_label AS OWNER_LABEL,
-    o.level_2_distributor AS LEVEL_2_DISTRIBUTOR,
-    o.level_3_distributor AS LEVEL_3_DISTRIBUTOR
+    COALESCE(
+        CASE
+            WHEN a.level_3_distributor IN ('IGA', 'CMG') THEN a.level_3_distributor
+            WHEN a.level_2_distributor = 'Interscope/Geffen/A&M' THEN 'IGA'
+            WHEN a.level_2_distributor IN ('Atlantic Music Group', 'Atlantic Records') THEN 'Atlantic Music Group'
+            ELSE a.level_2_distributor
+        END,
+        o.owner_label
+    ) AS OWNER_LABEL,
+    COALESCE(a.level_2_distributor, o.level_2_distributor) AS LEVEL_2_DISTRIBUTOR,
+    COALESCE(a.level_3_distributor, o.level_3_distributor) AS LEVEL_3_DISTRIBUTOR
 FROM weekly_ae w
+LEFT JOIN albums_week a
+  ON a.mrelg_id = w.mrelg_id
+ AND a.week_ending_date = w.week_end_date
 LEFT JOIN owner_map o
   ON o.mrelg_id = w.mrelg_id
 ORDER BY w.week_end_date, w.ae DESC

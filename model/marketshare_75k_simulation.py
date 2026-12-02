@@ -27,6 +27,7 @@ from .all_data_archetypes_simulator_ae import (
     resolve_scenario_multiplier,
 )
 from .marketshare_labels import TARGET_LABELS
+import luminate_year
 
 logger = logging.getLogger(__name__)
 
@@ -532,7 +533,7 @@ def build_release_weekly_component_forecast_df(
     artifacts_songs_singles: Optional[SimulatorArtifacts] = None,
 ) -> pd.DataFrame:
     """
-    Map per-release component decay curves onto 2026 week-ending dates.
+    Map per-release component decay curves onto Luminate-year week-ending dates.
 
     Returns a long frame with ``Week Ending Date``, ``streaming_equivalent``,
     ``product_sales``, ``song_sale_equivalent``, and ``total``.
@@ -600,24 +601,28 @@ def run_archetype_scenario(
     artifacts_streams_singles: Optional[SimulatorArtifacts] = None,
     artifacts_sales_singles: Optional[SimulatorArtifacts] = None,
     artifacts_songs_singles: Optional[SimulatorArtifacts] = None,
+    forecast_year: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Stitch 2026 actuals to a catalog baseline plus 75k-book injection.
+    Stitch chart-year actuals to a catalog baseline plus 75k-book injection.
 
+    ``forecast_year`` is Luminate YEAR (current_data_all), not calendar week.year.
     ``volume_threshold`` is a catalog floor (AE), not a binary include gate.
     Titles with W1/peak below 75k are not injected. For the 75k book, each
     future week contributes ``max(0, weekly_AE - volume_threshold)``.
     Production passes 20_000.
     """
-    
+    fy = int(forecast_year) if forecast_year is not None else luminate_year.latest_year()
     max_hist_date = actuals_2026["Week Ending Date"].max()
-    fut_sim = df_full[
-        (df_full["Week Ending Date"] > max_hist_date) & (df_full["Week Ending Date"].dt.year == 2026)
-    ].copy()
-    fut_dates = fut_sim["Week Ending Date"].sort_values().unique()
+    wk = pd.to_datetime(df_full["Week Ending Date"], errors="coerce")
+    in_year = luminate_year.weeks_in_year_mask(wk, fy)
+    fut_sim = df_full[(wk > max_hist_date) & in_year].copy()
+    fut_dates = pd.to_datetime(fut_sim["Week Ending Date"]).sort_values().unique()
 
-    # --- NEW: Create a separate timeline for the frontend tracker ---
-    tracker_dates = df_full[df_full["Week Ending Date"].dt.year == 2026]["Week Ending Date"].sort_values().unique()
+    from_df = pd.DatetimeIndex(wk.loc[in_year].sort_values().unique())
+    tracker_dates = pd.DatetimeIndex(
+        sorted(set(from_df).union(set(luminate_year.tracker_thursdays(fy))))
+    )
 
     inject_cols = _all_inject_cols()
     for col in inject_cols:
@@ -709,7 +714,7 @@ def run_archetype_scenario(
             "Drop Date": release.get("date"),
             "Cluster": cl_disp,
             "Scenario": str(release.get("scenario") or "Base"),
-            "2026 CY Volume": cy_total,
+            "CY Volume": cy_total,
         })
         if artist_curve is not None:
             df_tracker = df_tracker.merge(artist_curve, on="Week Ending Date", how="left")

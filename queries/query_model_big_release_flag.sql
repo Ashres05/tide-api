@@ -20,8 +20,13 @@ WITH target_albums AS (
         JOIN luminate_prod.extract_s.vw_musical_product_ds prod 
             ON prod.mp_id = mp.mp_id
     WHERE
-        m.compilation_type = 'Non Compilation'
-        AND LOWER(prod.display_artist) NOT LIKE '%various%' 
+        (
+            m.mrelg_id IN ({VA_ALLOW_MRELG})
+            OR (
+                m.compilation_type = 'Non Compilation'
+                AND LOWER(prod.display_artist) NOT LIKE '%various%'
+            )
+        ) 
         -- rolling 18mo album-freshness qualifier (do NOT replace with MIN_WEEK_END_DATE)
         AND m.first_sale_date >= DATEADD(MONTH, -18, CURRENT_DATE())
     QUALIFY ROW_NUMBER() OVER (

@@ -29,6 +29,7 @@ from sqlite_handler import (
 )
 from search_text import normalize_search_text
 import marketshare_from_csv
+import luminate_year
 import album_art
 import artist_art
 import label_art
@@ -111,12 +112,16 @@ MARKETSHARE_ACTUALS_QUERY = "select_marketshare_actuals.sql"
 MARKETSHARE_WEEKLY_ACTUALS_QUERY = "select_marketshare_weekly_actuals.sql"
 MRELG_METADATA_QUERY = "query_mrelg_id.sql"
 RELEASE_BACKFILL_QUERY = "query_release_backfill.sql"
+EXPECTED_RELEASE_OWNERS_QUERY = "query_expected_release_owners.sql"
 RELEASES_BY_ARTIST_QUERY = "query_releases_by_artist.sql"
 SEARCH_DISTRIBUTORS_QUERY = "query_search_distributors.sql"
 RELEASES_BY_DISTRIBUTOR_QUERY = "query_releases_by_distributor.sql"
 STREAMING_ROSTER_YTD_QUERY = "query_streaming_roster_ytd.sql"
 ROSTER_MAIN_ARTIST_IDS_QUERY = "query_roster_main_artist_ids.sql"
 GLOBAL_STREAMING_QUERY = "query_release_global_streaming.sql"
+GLOBAL_STREAMING_TERRITORY_QUERY = "query_release_global_streaming_by_territory.sql"
+TERRITORY_GRAPH_TOP_N_DEFAULT = 10
+TERRITORY_GRAPH_TOP_N_MAX = 50
 CREATE_STREAMING_ROSTER_2026_TABLE = "create_streaming_roster_2026_table.sql"
 INSERT_STREAMING_ROSTER_2026 = "insert_streaming_roster_2026.sql"
 STREAMING_ROSTER_2026_LIST_QUERY = "streaming_roster_2026_list.sql"
@@ -1006,7 +1011,7 @@ _FORECAST_CACHE_LOCK = _threading.Lock()
 # different target years stay isolated.
 _SEARCH_FORECAST_CACHE: Dict[Tuple[str, int, str, str], Tuple[float, pd.DataFrame]] = {}
 _SEARCH_FORECAST_CACHE_LOCK = _threading.Lock()
-_MARKETSHARE_YTD_CACHE: Optional[pd.DataFrame] = None
+_MARKETSHARE_YTD_CACHE: Dict[int, pd.DataFrame] = {}
 _MARKETSHARE_YTD_CACHE_LOCK = _threading.Lock()
 
 
@@ -1134,10 +1139,10 @@ def forecast_cache_clear() -> None:
 
 
 def marketshare_cache_clear() -> None:
-    """Drop cached marketshare unified_ytd frame (explicit invalidation only)."""
+    """Drop cached marketshare unified_ytd frames (explicit invalidation only)."""
     global _MARKETSHARE_YTD_CACHE
     with _MARKETSHARE_YTD_CACHE_LOCK:
-        _MARKETSHARE_YTD_CACHE = None
+        _MARKETSHARE_YTD_CACHE = {}
 
 
 def _cap_weekly_series(values: List[float] | None, max_weeks: int) -> List[float]:
@@ -1408,6 +1413,141 @@ def create_release(
         raise sqlite3.Error(f"Error creating release: {e}") from e
 
 
+def _quoted_sql_id_list(ids: List[str]) -> str:
+    return ", ".join("'" + str(i).replace("'", "''") + "'" for i in ids if str(i).strip())
+
+
+def reconcile_expected_release_owners(
+    *,
+    _sf: "Snowflake | None" = None,
+    patch_boot: bool = True,
+) -> dict:
+    """
+    Recheck LABEL_NAME on served EXPECTED_RELEASES against weekly_albums
+    (ICPN fallback). Updates even when the albums owner is outside
+    TARGET_LABELS so the 75k inject goes to Other instead of a stale
+    eight-owner (Alamo was injected as REPUBLIC Collective).
+    """
+    rows = _get_all_release_rows()
+    by_mrelg: Dict[str, dict] = {}
+    for row in rows:
+        keys = set(row.keys())
+        mid = str(row["MRELG_ID"] or "").strip() if "MRELG_ID" in keys else ""
+        if not mid:
+            continue
+        by_mrelg[mid] = {
+            "release_id": int(row["RELEASE_ID"]),
+            "title": str(row["TITLE"] or "").strip() if "TITLE" in keys else "",
+            "label_name": str(row["LABEL_NAME"] or "").strip() if "LABEL_NAME" in keys else "",
+        }
+    if not by_mrelg:
+        return {"updated": [], "unchanged": 0, "missing": [], "errors": []}
+
+    query = load_sql(EXPECTED_RELEASE_OWNERS_QUERY).replace(
+        "{MRELG_IDS}", _quoted_sql_id_list(list(by_mrelg))
+    )
+
+    @contextlib.contextmanager
+    def _maybe_conn():
+        if _sf is not None:
+            yield _sf
+        else:
+            with get_snowflake_connection() as sf2:
+                yield sf2
+
+    with _maybe_conn() as sf:
+        df = sf.query(query)
+
+    owners: Dict[str, Tuple[str, str]] = {}
+    if df is not None and not df.empty:
+        norm = {str(c).strip().lower(): c for c in df.columns}
+        mid_c = norm.get("mrelg_id")
+        lab_c = norm.get("owner_label")
+        src_c = norm.get("owner_source")
+        if mid_c and lab_c:
+            for rec in df.itertuples(index=False):
+                d = dict(zip(df.columns, rec))
+                mid = str(d.get(mid_c) or "").strip()
+                lab = str(d.get(lab_c) or "").strip()
+                src = str(d.get(src_c) or "").strip() if src_c else ""
+                if mid and lab and lab.upper() not in ("N/A", "NONE", "NAN"):
+                    owners[mid] = (lab, src)
+
+    updated: List[dict] = []
+    errors: List[dict] = []
+    missing: List[str] = []
+    unchanged = 0
+    try:
+        with sqlite_connect() as conn:
+            ensure_expected_releases_fw_columns(conn)
+            for mid, meta in by_mrelg.items():
+                if mid not in owners:
+                    missing.append(mid)
+                    continue
+                new_lab, src = owners[mid]
+                old_lab = meta["label_name"]
+                if new_lab == old_lab:
+                    unchanged += 1
+                    continue
+                try:
+                    conn.execute(
+                        "UPDATE EXPECTED_RELEASES SET LABEL_NAME = ? WHERE MRELG_ID = ?",
+                        (new_lab, mid),
+                    )
+                    updated.append(
+                        {
+                            "mrelg_id": mid,
+                            "release_id": meta["release_id"],
+                            "title": meta["title"],
+                            "from": old_lab,
+                            "to": new_lab,
+                            "source": src,
+                        }
+                    )
+                    logger.info(
+                        "reconcile_expected_release_owners: %s %s -> %s (%s)",
+                        mid,
+                        old_lab,
+                        new_lab,
+                        src or "unknown",
+                    )
+                except Exception as e:
+                    logger.exception(
+                        "reconcile_expected_release_owners: failed mrelg_id=%s", mid
+                    )
+                    errors.append({"mrelg_id": mid, "error": str(e)})
+    except Exception as e:
+        logger.exception("reconcile_expected_release_owners: sqlite update failed")
+        errors.append({"stage": "sqlite", "error": str(e)})
+
+    if updated:
+        marketshare_cache_clear()
+        if patch_boot:
+            try:
+                from boot_snapshot import patch_boot_json_release_labels
+
+                patch_boot_json_release_labels(
+                    {u["mrelg_id"]: u["to"] for u in updated}
+                )
+            except Exception:
+                logger.exception(
+                    "reconcile_expected_release_owners: boot.json label patch failed"
+                )
+
+    if missing:
+        logger.info(
+            "reconcile_expected_release_owners: %d mrelgs with no albums/icpn owner",
+            len(missing),
+        )
+
+    return {
+        "updated": updated,
+        "unchanged": unchanged,
+        "missing": missing,
+        "errors": errors,
+    }
+
+
 def _create_backfilled_release(
     *,
     mrelg_id: str,
@@ -1444,8 +1584,13 @@ def _create_backfilled_release(
     genre = mrelg_metadata["GENRE"].iloc[0]
 
     # Guardrails matching query_release_backfill.sql (VA / missing street).
+    # Soundtrack exceptions (GTAVI: The Album, etc.) are in va_allowlist.
+    from model.va_allowlist import is_va_allowlisted
+
     _va_artists = {"VARIOUS", "VARIOUS ARTISTS"}
-    if (str(artist or "").strip().upper() in _va_artists):
+    if (str(artist or "").strip().upper() in _va_artists) and not is_va_allowlisted(
+        mrelg_id
+    ):
         raise ValueError(
             f"MRELG ID {mrelg_id} is Various Artists; refusing backfill insert."
         )
@@ -1526,13 +1671,20 @@ def backfill_releases(
     Backfills releases from Snowflake into the local SQLite database.
 
     Returns a summary dict:
-        {"inserted": int, "skipped": int, "errors": [...]}
+        {"inserted": int, "skipped": int, "relabeled": int, "relabel": {...}, "errors": [...]}
+
+    Rechecks LABEL_NAME on every served EXPECTED_RELEASES row against
+    marketshare_weekly_albums (ICPN fallback) before scanning for new 75k
+    titles. New inserts are admitted only when the albums/ICPN owner is in
+    TARGET_LABELS; already-served titles keep their board seat and inject
+    Other when the owner is outside the eight.
 
     Incremental mode (default when EXPECTED_RELEASES already has rows):
       Only queries Snowflake for releases whose release_date falls within the last
-      TIDE_BACKFILL_LOOKBACK_DAYS (default 90 days). Older rows are already in SQLite.
-      Set TIDE_BACKFILL_FULL=1 to force a complete scan. Candidates include albums
-      and singles (see query_release_backfill.sql); PRODUCT_TYPE is stored on insert.
+      TIDE_BACKFILL_LOOKBACK_DAYS (default 90 days). Older rows are already in SQLite
+      and still get the owner recheck. Set TIDE_BACKFILL_FULL=1 to force a complete
+      scan. Candidates include albums and singles (see query_release_backfill.sql);
+      PRODUCT_TYPE is stored on insert.
 
     run_sqlite_refresh:
       When True (default) and new releases were inserted, update_sqlite_main() is
@@ -1580,28 +1732,42 @@ def backfill_releases(
         "backfill_releases: running Snowflake query_release_backfill for %d labels...",
         len(TARGET_LABELS),
     )
-    # Single Snowflake connection reused for the candidate list AND per-release metadata.
+    inserted = 0
+    skipped = 0
+    errors: list[dict] = []
+    relabel: dict = {"updated": [], "unchanged": 0, "missing": [], "errors": []}
+    # Single Snowflake connection reused for owner recheck, candidate list,
+    # and per-release metadata.
     with get_snowflake_connection() as sf:
+        try:
+            relabel = reconcile_expected_release_owners(_sf=sf, patch_boot=True)
+            errors.extend(relabel.get("errors") or [])
+            logger.info(
+                "backfill_releases: rechecked %d served owners (%d relabeled)",
+                len(existing_mrelg_ids),
+                len(relabel.get("updated") or []),
+            )
+        except Exception as e:
+            logger.exception("backfill_releases: owner recheck failed")
+            errors.append({"stage": "reconcile_expected_release_owners", "error": str(e)})
+
         df = sf.query(query)
         logger.info("backfill_releases: Snowflake returned %d candidate rows", len(df))
 
         if df.empty:
-            return {"inserted": 0, "skipped": 0, "errors": []}
-
-        pending = [
-            (mid, rtype, lbl)
-            for mid, rtype, lbl in _backfill_candidates_from_df(df)
-            if mid and mid not in existing_mrelg_ids
-        ]
-        skipped = len(df) - len(pending)
-        logger.info(
-            "backfill_releases: %d new / %d already in SQLite",
-            len(pending),
-            skipped,
-        )
-
-        inserted = 0
-        errors: list[dict] = []
+            pending = []
+        else:
+            pending = [
+                (mid, rtype, lbl)
+                for mid, rtype, lbl in _backfill_candidates_from_df(df)
+                if mid and mid not in existing_mrelg_ids
+            ]
+            skipped = len(df) - len(pending)
+            logger.info(
+                "backfill_releases: %d new / %d already in SQLite",
+                len(pending),
+                skipped,
+            )
 
         for mrelg_id, release_type, label_name in pending:
             try:
@@ -1661,12 +1827,19 @@ def backfill_releases(
             "backfill_releases: skipping update_sqlite_main (run_sqlite_refresh=False)"
         )
 
-    # Push DB to S3 whenever we mutated SQLite (either by insert OR by
-    # update_sqlite_main refreshing the per-release metrics tables).
-    if inserted > 0 or run_sqlite_refresh:
+    # Push DB to S3 whenever we mutated SQLite (insert, metrics refresh,
+    # or owner relabel).
+    relabeled_n = len(relabel.get("updated") or [])
+    if inserted > 0 or run_sqlite_refresh or relabeled_n > 0:
         sync_db_to_s3()
 
-    return {"inserted": inserted, "skipped": skipped, "errors": errors}
+    return {
+        "inserted": inserted,
+        "skipped": skipped,
+        "relabeled": relabeled_n,
+        "relabel": relabel,
+        "errors": errors,
+    }
 
 
 def streaming_forecast_route(product_type: str | None) -> str:
@@ -1856,7 +2029,9 @@ def backfill_streaming_roster() -> dict:
     Full scan (first run or TIDE_STREAMING_ROSTER_FULL=1):
       release_date >= CURRENT_DATE - N weeks (default 78; override with
       TIDE_STREAMING_ROSTER_FULL_WEEKS), still gated by the SQL US-week AE >= 10k
-      threshold. Clears STREAMING_ROSTER_2026 first so the table matches that window.
+      threshold. Clears STREAMING_ROSTER_2026 first so the table matches that
+      78-week Current window. That DELETE is not a chart-year rollover —
+      do not clear this table when Luminate YEAR flips to 2027.
 
     Incremental (default when the table already has rows):
       release_date >= (max RELEASE_DATE in roster) minus TIDE_STREAMING_ROSTER_OVERLAP_DAYS
@@ -2020,6 +2195,40 @@ def get_change_attribution(
     )
 
 
+def get_year_impact_releases(
+    year: Optional[int] = None,
+    *,
+    limit: Optional[int] = None,
+    include_weekly: bool = False,
+) -> dict:
+    """
+    Ranked Current-floor titles by share of inverted Current-US pie for one
+    Luminate YEAR. Rebuilt weekly while that YEAR is latest; frozen after the flip.
+    List payload omits weekly curves (boot / table). Pass include_weekly=True
+    or use get_year_impact_release for the AE popup series.
+    """
+    import year_impact
+
+    return year_impact.serve(year, limit=limit, include_weekly=include_weekly)
+
+
+def get_year_impact_release(
+    mrelg_id: str,
+    year: Optional[int] = None,
+) -> dict:
+    """One year-impact title plus its frozen YEAR weekly Actuals."""
+    import year_impact
+
+    return year_impact.serve_one(mrelg_id, year=year)
+
+
+def get_year_wrapped(year: Optional[int] = None) -> dict:
+    """AMG marketshare Wrapped for one Luminate YEAR. Frozen after YEAR flip."""
+    import year_wrapped
+
+    return year_wrapped.serve(year)
+
+
 def get_change_attribution_json(
     week_ending_date: str | None = None,
     *,
@@ -2067,14 +2276,13 @@ def get_ytd_fiscal_revenue_by_label_json(
     level_2_distributor: str | None = None,
     level_3_distributor: str | None = None,
 ) -> str:
-    return json.dumps(
+    return _json_dumps(
         get_ytd_fiscal_revenue_by_label(
             week_end_date=week_end_date,
             level_1_distributor=level_1_distributor,
             level_2_distributor=level_2_distributor,
             level_3_distributor=level_3_distributor,
-        ),
-        default=str,
+        )
     )
 
 
@@ -2092,10 +2300,7 @@ def get_quarterly_share_and_qtd_json(
     *,
     fiscal_year: int | None = None,
 ) -> str:
-    return json.dumps(
-        get_quarterly_share_and_qtd(fiscal_year=fiscal_year),
-        default=str,
-    )
+    return _json_dumps(get_quarterly_share_and_qtd(fiscal_year=fiscal_year))
 
 
 def get_quarterly_share_level3(
@@ -2117,12 +2322,11 @@ def get_quarterly_share_level3_json(
     fiscal_year: int | None = None,
     profit_center_label: str | None = None,
 ) -> str:
-    return json.dumps(
+    return _json_dumps(
         get_quarterly_share_level3(
             fiscal_year=fiscal_year,
             profit_center_label=profit_center_label,
-        ),
-        default=str,
+        )
     )
 
 
@@ -2151,14 +2355,13 @@ def get_platform_marketshare_json(
     year: int | None = None,
     label_bucket: str | None = None,
 ) -> str:
-    return json.dumps(
+    return _json_dumps(
         get_platform_marketshare(
             dataset_key,
             period_start_date=period_start_date,
             year=year,
             label_bucket=label_bucket,
-        ),
-        default=str,
+        )
     )
 
 
@@ -2219,7 +2422,7 @@ def get_releases_by_q_amg_labels_json(
     comparison_fiscal_year: int | None = None,
     comparison_fiscal_quarter: str | None = None,
 ) -> str:
-    return json.dumps(
+    return _json_dumps(
         get_releases_by_q_amg_labels(
             level_3_distributor=level_3_distributor,
             profit_center_label=profit_center_label,
@@ -2229,8 +2432,7 @@ def get_releases_by_q_amg_labels_json(
             baseline_fiscal_quarter=baseline_fiscal_quarter,
             comparison_fiscal_year=comparison_fiscal_year,
             comparison_fiscal_quarter=comparison_fiscal_quarter,
-        ),
-        default=str,
+        )
     )
 
 
@@ -2328,17 +2530,25 @@ def get_release(id: int) -> dict:
         raise sqlite3.Error(f"Error getting release: {e}") from e
 
 
-def get_all_releases() -> List[dict]:
+def get_all_releases(year: Optional[int] = None) -> List[dict]:
     """
     Gets all releases from the database.
     Returns a list of dictionaries of the release data.
+    ``year`` filters by Luminate street YEAR (archive) or YEAR + 78-week
+    Current window (latest / main board).
     """
     try:
+        y = luminate_year.resolve_year(year) if year is not None else None
+        latest = luminate_year.latest_year() if y is not None else None
         rows = [{k: row[k] for k in row.keys()} for row in _get_all_release_rows()]
         out: List[Dict[str, Any]] = []
         for r in rows:
             rid = r.get("RELEASE_ID")
             if rid is None:
+                continue
+            if y is not None and not luminate_year.release_on_year_board(
+                r.get("RELEASE_DATE"), y, latest=latest, archive=True
+            ):
                 continue
             out.append(
                 {
@@ -2352,13 +2562,13 @@ def get_all_releases() -> List[dict]:
         raise sqlite3.Error(f"Error getting all releases: {e}")
 
 
-def get_all_releases_series_json() -> str:
+def get_all_releases_series_json(year: Optional[int] = None) -> str:
     """
     Returns a JSON string of the compact releases series from `get_all_releases()`.
 
     Shape: [{"id": <int>, "album": <str>, "artist": <str>}, ...]
     """
-    return json.dumps(get_all_releases())
+    return json.dumps(get_all_releases(year=year))
 
 
 # ---------------------------------------------------------------------------
@@ -2942,7 +3152,7 @@ def get_known_component_vols(
     return result
 
 
-def get_marketshare_actuals() -> pd.DataFrame:
+def get_marketshare_actuals(year: Optional[int] = None) -> pd.DataFrame:
     """
     Year-to-date observed marketshare timeline derived directly from
     Current_Data.csv (the same file the LGBM/Prophet trainer ingests). The
@@ -2950,24 +3160,39 @@ def get_marketshare_actuals() -> pd.DataFrame:
     boundary weeks straddling Jan 1 are bucketed correctly without any
     ``startsWith('YYYY')`` heuristics.
 
-    Returns rows tagged Data_Type='Actual' in the unified_ytd schema. Reads
-    are O(1) after the first hit (in-memory cache invalidated by
-    reload_artifacts() at the end of every refresh_weekly).
+    ``year`` defaults to max Luminate YEAR. Completed years are served from
+    the freeze written at the YEAR flip and are not re-cumulated.
     """
-    return marketshare_from_csv.ytd_actuals_for_year()
+    y = luminate_year.resolve_year(year)
+    return marketshare_from_csv.ytd_actuals_for_year(y)
 
 
-def _weekly_marketshare_observed() -> pd.DataFrame:
+def _weekly_marketshare_observed(year: Optional[int] = None) -> pd.DataFrame:
     """
-    Per-week observed marketshare for the current Luminate chart-year, sourced
+    Per-week observed marketshare for one Luminate chart-year, sourced
     directly from Current_Data.csv. Used to overlay engine forecasts so the
     "actual" portion of the YTD chart matches the same CSV the trainer ingests
     (no SQLite-vs-CSV cadence drift). Shares are percent points.
     """
-    return marketshare_from_csv.weekly_actuals_for_year()
+    y = luminate_year.resolve_year(year)
+    return marketshare_from_csv.weekly_actuals_for_year(y)
 
 
-def _apply_weekly_actuals_to_unified_ytd(unified_ytd: pd.DataFrame) -> pd.DataFrame:
+def _release_maps_for_year(year: int) -> List[dict]:
+    """EXPECTED_RELEASES whose street belongs on the year board (Luminate YEAR / 78w)."""
+    latest = luminate_year.latest_year()
+    out: List[dict] = []
+    for row in _get_all_release_rows():
+        mapped = _sqlite_row_to_release_map(row)
+        if luminate_year.release_on_year_board(mapped.get("date"), int(year), latest=latest):
+            out.append(mapped)
+    return out
+
+
+def _apply_weekly_actuals_to_unified_ytd(
+    unified_ytd: pd.DataFrame,
+    year: Optional[int] = None,
+) -> pd.DataFrame:
     """
     Replace weekly Active_Share / Total_Market for weeks present in
     Current_Data.csv so /v1/marketshare/weekly stitches actuals (past) +
@@ -2979,7 +3204,7 @@ def _apply_weekly_actuals_to_unified_ytd(unified_ytd: pd.DataFrame) -> pd.DataFr
     """
     if unified_ytd.empty:
         return unified_ytd
-    obs = _weekly_marketshare_observed()
+    obs = _weekly_marketshare_observed(year)
     if obs.empty:
         return unified_ytd
 
@@ -3027,51 +3252,118 @@ def _apply_weekly_actuals_to_unified_ytd(unified_ytd: pd.DataFrame) -> pd.DataFr
     return merged
 
 
-def get_marketshare_forecasts(week_ending_date: str | None = None) -> pd.DataFrame:
+def get_marketshare_forecasts(
+    week_ending_date: str | None = None,
+    year: Optional[int] = None,
+    *,
+    use_freeze: bool = True,
+) -> pd.DataFrame:
     """
     Takes in a week ending date and returns the marketshare forecasts for that week.
     The week ending date must be in the format YYYY-MM-DD if provided.
     If no week ending date is provided, all marketshare forecasts are returned.
+
+    ``year`` is Luminate YEAR (default: max in current_data_all). Completed
+    years are served from the freeze written at the YEAR flip.
     """
     global _MARKETSHARE_YTD_CACHE
 
-    # Verify the week ending date (if provided).
+    y = luminate_year.resolve_year(year)
     if week_ending_date is not None:
         _validate_date(week_ending_date)
 
+    if use_freeze and luminate_year.is_frozen(y):
+        frozen = luminate_year.load_frozen_weekly(y)
+        if not frozen.empty:
+            if week_ending_date is None:
+                return frozen.copy()
+            mask = frozen["Week Ending Date"].astype(str) == week_ending_date.strip()
+            return frozen.loc[mask].copy()
+
     with _MARKETSHARE_YTD_CACHE_LOCK:
-        cached = None if _MARKETSHARE_YTD_CACHE is None else _MARKETSHARE_YTD_CACHE.copy()
+        cached = _MARKETSHARE_YTD_CACHE.get(y)
+        cached = None if cached is None else cached.copy()
     if cached is not None:
         if week_ending_date is None:
             return cached
         mask = cached["Week Ending Date"].astype(str) == week_ending_date.strip()
         return cached.loc[mask].copy()
 
-    # Get all releases and verify the parquet file.
-    releases = [_sqlite_row_to_release_map(row) for row in _get_all_release_rows()]
+    releases = _release_maps_for_year(y)
     df_full = ARTIFACTS_DIR / "df_full.parquet"
     _verify_parquet_file(df_full)
 
-    # Simulate the releases and return the marketshare forecasts for the week ending date.
-    forecasts = get_engine().simulate(releases)
+    forecasts = get_engine().simulate(releases, forecast_year=y)
     unified_ytd = pd.DataFrame(forecasts["unified_ytd"])
     if unified_ytd.empty:
         return unified_ytd
-    unified_ytd = _apply_weekly_actuals_to_unified_ytd(unified_ytd)
+    unified_ytd = _apply_weekly_actuals_to_unified_ytd(unified_ytd, year=y)
     with _MARKETSHARE_YTD_CACHE_LOCK:
-        _MARKETSHARE_YTD_CACHE = unified_ytd.copy()
+        _MARKETSHARE_YTD_CACHE[y] = unified_ytd.copy()
     if week_ending_date is None:
         return unified_ytd.copy()
-    else:
-        mask = unified_ytd["Week Ending Date"].astype(str) == week_ending_date.strip()
-        return unified_ytd.loc[mask].copy()
+    mask = unified_ytd["Week Ending Date"].astype(str) == week_ending_date.strip()
+    return unified_ytd.loc[mask].copy()
 
 
-def get_release_forecasts(id: int, week_ending_date: str | None = None) -> pd.DataFrame:
+def get_amg_l3_forecasts(
+    week_ending_date: str | None = None,
+    year: Optional[int] = None,
+    *,
+    use_freeze: bool = True,
+) -> pd.DataFrame:
+    """
+    AMG Current-US L3 sidecar (Atlantic Records / 10K / 300 / Other AMG).
+
+    Does not alter the eight-owner weekly frame. Lazy-imports model.amg_l3.
+    """
+    if week_ending_date is not None:
+        _validate_date(week_ending_date)
+    from model.amg_l3 import get_amg_l3_forecasts as _get
+
+    return _get(week_ending_date, year=year, use_freeze=use_freeze)
+
+
+def get_amg_l3_titles(
+    week_ending_date: str | None = None,
+    level_3_distributor: str | None = None,
+    include_duplicates: bool = False,
+) -> dict:
+    """AMG L3 Current-window titles with weekly AE for one Thursday (not 75k inject)."""
+    if week_ending_date is not None:
+        _validate_date(week_ending_date)
+    from model.amg_l3_titles import list_titles
+
+    return list_titles(week_ending_date, level_3_distributor, include_duplicates)
+
+
+def get_amg_l3_title_weekly(mrelg_id: str) -> dict:
+    """Weekly AE + simple EOY retention for one AMG L3 Current-window title."""
+    from model.amg_l3_titles import title_weekly
+
+    return title_weekly(mrelg_id)
+
+
+def get_amg_l3_title_weeks(
+    level_3_distributor: str | None = None,
+    include_forecast: bool = True,
+    include_duplicates: bool = False,
+) -> dict:
+    """All Current-window AMG L3 titles with L3 + weekly AE and optional EOY tail."""
+    from model.amg_l3_titles import list_title_weeks
+
+    return list_title_weeks(level_3_distributor, include_forecast, include_duplicates)
+
+
+def get_release_forecasts(
+    id: int,
+    week_ending_date: str | None = None,
+    year: Optional[int] = None,
+) -> pd.DataFrame:
     """
     Weekly marketshare component forecasts for one EXPECTED_RELEASES row.
 
-    Returns one row per 2026 week-ending date with ``data_type`` (``Actual`` /
+    Returns one row per Luminate-year week-ending date with ``data_type`` (``Actual`` /
     ``Forecast``), US album-equivalent volumes: ``streaming_equivalent``,
     ``product_sales``, ``song_sale_equivalent``, and ``total`` (sum of the three
     channels). Actual weeks match ``known_week_dates`` from
@@ -3106,10 +3398,12 @@ def get_release_forecasts(id: int, week_ending_date: str | None = None) -> pd.Da
     if engine.df_full is None or engine.df_full.empty:
         raise ValueError("Forecast engine df_full is not loaded.")
 
-    tracker_dates = (
-        engine.df_full[engine.df_full["Week Ending Date"].dt.year == 2026]["Week Ending Date"]
-        .sort_values()
-        .unique()
+    street_y = luminate_year.year_of_street(release.get("date"))
+    fy = int(year) if year is not None else (street_y or luminate_year.latest_year())
+    wk = pd.to_datetime(engine.df_full["Week Ending Date"], errors="coerce")
+    in_year = luminate_year.weeks_in_year_mask(wk, fy)
+    tracker_dates = pd.DatetimeIndex(
+        sorted(set(wk.loc[in_year].dropna()).union(set(luminate_year.tracker_thursdays(fy))))
     )
 
     weekly = build_release_weekly_component_forecast_df(
@@ -3272,6 +3566,7 @@ def refresh_weekly(force_refresh_parquets: bool = False) -> dict:
          spike / df_full. Skips AE parquet KMeans/DNA and archetype decay.
       5. backfill_releases — new Luminate titles. Skipped when
          TIDE_WEEKLY_SKIP_BACKFILL=1.
+      5b. amg_l3 sidecar (non-fatal) — L3 mix + 75k split after parent reload.
       6. S3 push + second boot export (fresh marketshare + expected releases).
 
     Search snapshots (12M Snowflake extract) are not part of this job.
@@ -3398,6 +3693,9 @@ def refresh_weekly(force_refresh_parquets: bool = False) -> dict:
             "ok": True,
             "elapsed_sec": _elapsed(t0),
             "csv_stages": csv_stages,
+            "frozen_chart_years": refresh_result.get("frozen_chart_years") or {},
+            "year_impact": refresh_result.get("year_impact") or {},
+            "year_wrapped": refresh_result.get("year_wrapped") or {},
         }
         if optional_csv_errors:
             refresh_data_summary["optional_csv_errors"] = optional_csv_errors
@@ -3444,6 +3742,27 @@ def refresh_weekly(force_refresh_parquets: bool = False) -> dict:
 
     set_step("reload_artifacts")
     reload_artifacts()
+
+    # AMG L3 sidecar: mix + 75k split on top of the just-reloaded parent weekly.
+    # Non-fatal — eight-owner weekly / boot still ship if this fails.
+    set_step("amg_l3:start")
+    t0 = _now()
+    try:
+        from model.amg_l3 import refresh as refresh_amg_l3
+
+        l3_summary = refresh_amg_l3()
+        summary["stages"]["amg_l3"] = {
+            "ok": True,
+            "elapsed_sec": _elapsed(t0),
+            **{k: v for k, v in l3_summary.items() if k != "ok"},
+        }
+    except Exception as e:
+        logger.exception("refresh_weekly: amg_l3 sidecar failed; continuing")
+        summary["stages"]["amg_l3"] = {
+            "ok": False,
+            "error": str(e),
+            "elapsed_sec": _elapsed(t0),
+        }
 
     # Push CSVs / DB / artifacts even if the second boot export fails.
     set_step("sync_to_s3")
@@ -3541,6 +3860,12 @@ def reload_artifacts() -> None:
     GLOBAL_FORECAST_ENGINE = None
     GLOBAL_WORLDWIDE_ARTIFACTS = None
     GLOBAL_WORLDWIDE_SINGLES_ARTIFACTS = None
+    try:
+        from snowflake_conn import clear_sql_cache
+
+        clear_sql_cache()
+    except Exception:
+        logger.exception("reload_artifacts: clear_sql_cache failed")
     forecast_cache_clear()
     marketshare_cache_clear()
     marketshare_from_csv.clear_cache()
@@ -3550,6 +3875,18 @@ def reload_artifacts() -> None:
     import change_attribution
 
     change_attribution.clear_cache()
+    try:
+        from model.amg_l3 import clear_cache as amg_l3_clear_cache
+
+        amg_l3_clear_cache()
+    except Exception:
+        logger.exception("reload_artifacts: amg_l3.clear_cache failed")
+    try:
+        from model.amg_l3_titles import clear_cache as amg_l3_titles_clear_cache
+
+        amg_l3_titles_clear_cache()
+    except Exception:
+        logger.exception("reload_artifacts: amg_l3_titles.clear_cache failed")
     import quarterly_share_from_csv
     import quarterly_share_level3_from_csv
     import releases_by_q_amg_labels_from_csv
@@ -3562,6 +3899,34 @@ def reload_artifacts() -> None:
     album_art.clear_cache()
     artist_art.clear_cache()
     label_art.clear_cache()
+
+
+def _nan_to_none(obj: Any) -> Any:
+    """Replace NaN / Inf with None so json.dumps is browser-safe (JSON.parse)."""
+    if isinstance(obj, dict):
+        return {k: _nan_to_none(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_nan_to_none(v) for v in obj]
+    if obj is None:
+        return None
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        return None
+    try:
+        if obj != obj:
+            return None
+    except Exception:
+        pass
+    try:
+        if pd.isna(obj):
+            return None
+    except (ValueError, TypeError):
+        pass
+    return obj
+
+
+def _json_dumps(obj: Any) -> str:
+    """RFC JSON for the browser. ``NaN`` is not valid JSON.parse input."""
+    return json.dumps(_nan_to_none(obj), default=str, allow_nan=False)
 
 
 def df_to_json(
@@ -4132,6 +4497,216 @@ def get_daily_global_streams_by_mrelg(mrelg_id: str) -> pd.DataFrame:
     df["report_date"] = df["report_date"].astype(str)
     df["global_streams"] = pd.to_numeric(df["global_streams"], errors="coerce").fillna(0.0)
     return df[["report_date", "global_streams"]]
+
+
+def _territory_week_iso(value: Any) -> str:
+    ts = pd.to_datetime(value, errors="coerce")
+    if pd.isna(ts):
+        return str(value)[:10]
+    return pd.Timestamp(ts).strftime("%Y-%m-%d")
+
+
+def _territory_graph_points(
+    weeks: pd.DataFrame,
+    *,
+    top_n: int,
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+    """Roll weekly country rows into stacked-bar points; top_n by window total + Other."""
+    empty: list[dict[str, Any]] = []
+    if weeks.empty:
+        return empty, [], empty
+    totals = (
+        weeks.groupby("country_code", as_index=False, sort=False)["streams"]
+        .sum()
+        .sort_values(["streams", "country_code"], ascending=[False, True], kind="mergesort")
+    )
+    mix = [
+        {
+            "country_code": str(r.country_code),
+            "streams": round(float(r.streams), 1),
+        }
+        for r in totals.itertuples(index=False)
+    ]
+    window_total = float(totals["streams"].sum())
+    if window_total > 0:
+        for row in mix:
+            row["pct"] = round(float(row["streams"]) / window_total, 4)
+    else:
+        for row in mix:
+            row["pct"] = 0.0
+
+    if top_n <= 0 or len(totals) <= top_n:
+        keep = set(totals["country_code"].astype(str))
+        sort_countries = [str(c) for c in totals["country_code"].tolist()]
+        mapped = weeks.copy()
+    else:
+        keep_list = [str(c) for c in totals["country_code"].head(int(top_n)).tolist()]
+        keep = set(keep_list)
+        mapped = weeks.copy()
+        mapped["country_code"] = mapped["country_code"].where(
+            mapped["country_code"].isin(keep), "Other"
+        )
+        mapped = (
+            mapped.groupby(["week_ending_date", "country_code"], as_index=False, sort=False)[
+                "streams"
+            ]
+            .sum()
+        )
+        sort_countries = keep_list + (["Other"] if "Other" in set(mapped["country_code"]) else [])
+
+    week_tot = mapped.groupby("week_ending_date", as_index=False)["streams"].sum()
+    week_tot = week_tot.rename(columns={"streams": "week_total"})
+    stacked = mapped.merge(week_tot, on="week_ending_date", how="left")
+    stacked["week_total"] = pd.to_numeric(stacked["week_total"], errors="coerce").fillna(0.0)
+    stacked["pct"] = 0.0
+    nz = stacked["week_total"] > 0
+    stacked.loc[nz, "pct"] = stacked.loc[nz, "streams"] / stacked.loc[nz, "week_total"]
+    order = {c: i for i, c in enumerate(sort_countries)}
+    stacked["_ord"] = stacked["country_code"].map(order).fillna(len(order))
+    stacked = stacked.sort_values(
+        ["week_ending_date", "_ord"], kind="mergesort"
+    )
+    points = [
+        {
+            "week_ending_date": str(r.week_ending_date),
+            "country_code": str(r.country_code),
+            "streams": round(float(r.streams), 1),
+            "pct": round(float(r.pct), 4),
+            "week_total": round(float(r.week_total), 1),
+        }
+        for r in stacked.itertuples(index=False)
+    ]
+    return points, sort_countries, mix
+
+
+def get_global_streaming_by_territory(
+    mrelg_id: str,
+    *,
+    top_n: int = TERRITORY_GRAPH_TOP_N_DEFAULT,
+) -> dict[str, Any]:
+    """
+    Weekly OnDemand streams by country for one MRELG (actuals only).
+
+    Same Luminate fact and week window as worldwide global_streaming, with
+    COUNTRY_CODE = AA excluded. Live Snowflake; no SQLite cache; no forecast.
+    """
+    import re
+
+    from sqlite_handler import _snowflake_str
+
+    if not isinstance(mrelg_id, str) or not mrelg_id.strip():
+        raise ValueError("mrelg_id is required.")
+    mrelg_id = mrelg_id.strip()
+    if not re.fullmatch(r"MRELG[0-9A-Fa-f]{32}", mrelg_id):
+        raise ValueError("mrelg_id is not a valid Luminate release-group id.")
+    try:
+        top_n_i = int(top_n)
+    except (TypeError, ValueError) as e:
+        raise ValueError("top_n must be an integer.") from e
+    if top_n_i < 0 or top_n_i > TERRITORY_GRAPH_TOP_N_MAX:
+        raise ValueError(f"top_n must be between 0 and {TERRITORY_GRAPH_TOP_N_MAX}.")
+
+    meta = _resolve_mrelg_metadata_local(mrelg_id) or _resolve_mrelg_metadata_from_streaming_roster(
+        mrelg_id
+    )
+    release_date: Optional[str] = None
+    if meta:
+        rd = meta.get("release_date")
+        release_date = str(rd).split(" ")[0] if rd else None
+    if not release_date:
+        try:
+            with get_snowflake_connection() as sf_meta:
+                snowflake_meta = _resolve_mrelg_metadata_snowflake(mrelg_id, sf_meta)
+                release_date = (snowflake_meta.get("release_date") or "").split(" ")[0] or None
+                if meta is None:
+                    meta = snowflake_meta
+        except Exception as e:
+            logger.warning(
+                "get_global_streaming_by_territory: metadata lookup failed for %s: %s",
+                mrelg_id,
+                e,
+            )
+    if not release_date:
+        release_date = "2018-01-01"
+
+    sql = (
+        load_sql(GLOBAL_STREAMING_TERRITORY_QUERY)
+        .replace("{MRELG_ID}", _snowflake_str(mrelg_id))
+        .replace("{RELEASE_DATE}", _snowflake_str(release_date))
+    )
+    with get_snowflake_connection() as sf:
+        if sf.conn is not None:
+            cur = sf.conn.cursor()
+            try:
+                cur.execute("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120")
+            finally:
+                cur.close()
+        df = sf.query(sql)
+
+    if df is None or df.empty:
+        weeks = pd.DataFrame(columns=["week_ending_date", "country_code", "streams"])
+    else:
+        df = df.rename(columns=str.lower)
+        if "week_ending_date" not in df.columns or "country_code" not in df.columns:
+            raise RuntimeError(
+                f"territory query returned unexpected columns: {list(df.columns)}"
+            )
+        weeks = pd.DataFrame(
+            {
+                "week_ending_date": df["week_ending_date"].map(_territory_week_iso),
+                "country_code": (
+                    df["country_code"].fillna("").astype(str).str.strip().str.upper()
+                ),
+                "streams": pd.to_numeric(df["streams"], errors="coerce").fillna(0.0),
+            }
+        )
+        weeks = weeks.loc[
+            (weeks["country_code"] != "")
+            & (weeks["country_code"] != "AA")
+            & (weeks["streams"] > 0)
+        ].copy()
+        weeks = (
+            weeks.groupby(["week_ending_date", "country_code"], as_index=False, sort=False)[
+                "streams"
+            ]
+            .sum()
+            .sort_values(["week_ending_date", "streams"], ascending=[True, False])
+        )
+
+    points, sort_countries, mix = _territory_graph_points(weeks, top_n=top_n_i)
+    as_of = weeks["week_ending_date"].max() if not weeks.empty else None
+    rows = [
+        {
+            "week_ending_date": str(r.week_ending_date),
+            "country_code": str(r.country_code),
+            "streams": round(float(r.streams), 1),
+        }
+        for r in weeks.itertuples(index=False)
+    ]
+    return {
+        "mrelg_id": mrelg_id,
+        "title": (meta or {}).get("title") or None,
+        "artist": (meta or {}).get("artist") or None,
+        "release_date": (meta or {}).get("release_date") or release_date,
+        "grain": "weekly",
+        "metric": "OnDemand Streams",
+        "exclude_country_codes": ["AA"],
+        "as_of": as_of,
+        "top_n": top_n_i,
+        "count": len(rows),
+        "n_countries": int(weeks["country_code"].nunique()) if not weeks.empty else 0,
+        "rows": rows,
+        "mix": mix,
+        "graph": {
+            "grain": "weekly",
+            "group": "COUNTRY_CODE",
+            "top_n": top_n_i,
+            "points": points,
+            "sort_countries": sort_countries,
+            "x_title": "Week ending",
+            "y_title": "Streams",
+        },
+    }
 
 
 def get_mrelg_isrc_report(

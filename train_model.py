@@ -84,9 +84,47 @@ def refresh_data(*, csv_only: bool = False) -> dict[str, Any]:
     """
     _set_step("refresh_data:pull_csvs")
     csv_stages, optional_csv_errors = _refresh_data_directory()
+    freeze_summary: dict[str, Any] = {}
+    try:
+        import luminate_year
+
+        # First weekly cron after YEAR advances (2026 → 2027): write-once pie
+        # actuals/weekly and archive highlights + AE. Not a frozen boot.json.
+        _set_step("refresh_data:freeze_completed_years")
+        freeze_summary = luminate_year.freeze_completed_chart_years()
+        logger.info("refresh_data: freeze_completed_chart_years %s", freeze_summary)
+    except Exception:
+        logger.exception("refresh_data: freeze_completed_chart_years failed; continuing train")
+        freeze_summary = {"ok": False, "error": "freeze failed"}
+    impact_summary: dict[str, Any] = {}
+    try:
+        import year_impact
+
+        _set_step("refresh_data:year_impact_releases")
+        impact_summary = year_impact.refresh_year_impact_lists()
+        logger.info("refresh_data: year_impact %s", impact_summary)
+    except Exception:
+        logger.exception("refresh_data: year_impact failed; continuing train")
+        impact_summary = {"ok": False, "error": "year_impact failed"}
+    wrapped_summary: dict[str, Any] = {}
+    try:
+        import year_wrapped
+
+        _set_step("refresh_data:year_wrapped")
+        wrapped_summary = year_wrapped.refresh_year_wrapped()
+        logger.info("refresh_data: year_wrapped %s", wrapped_summary)
+    except Exception:
+        logger.exception("refresh_data: year_wrapped failed; continuing train")
+        wrapped_summary = {"ok": False, "error": "year_wrapped failed"}
     _set_step("refresh_data:train_artifacts")
     train_model(csv_only=csv_only)
-    return {"csv_stages": csv_stages, "optional_csv_errors": optional_csv_errors}
+    return {
+        "csv_stages": csv_stages,
+        "optional_csv_errors": optional_csv_errors,
+        "frozen_chart_years": freeze_summary,
+        "year_impact": impact_summary,
+        "year_wrapped": wrapped_summary,
+    }
 
 
 def update_parquet_metrics(sf: Snowflake) -> None:
@@ -335,6 +373,23 @@ def _run_incremental_first_sale_query(
     return df
 
 
+def _coalesce_case_insensitive_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """If a concat mixed WEEK_END_DATE + week_end_date, keep one filled series."""
+    groups: dict[str, list[str]] = {}
+    for c in df.columns:
+        groups.setdefault(str(c).strip().lower(), []).append(str(c))
+    if all(len(names) == 1 for names in groups.values()):
+        return df
+    out = pd.DataFrame(index=df.index)
+    for names in groups.values():
+        combined = df[names[0]]
+        for n in names[1:]:
+            combined = combined.where(pd.notna(combined), df[n])
+        nonempty = [n for n in names if df[n].notna().any()]
+        out[nonempty[-1] if nonempty else names[0]] = combined
+    return out
+
+
 def _append_and_write_csv(
     path: Path,
     new_df: pd.DataFrame,
@@ -365,6 +420,7 @@ def _append_and_write_csv(
         merged = new_df.copy()
 
     merged.columns = [str(c).strip().lstrip("\ufeff") for c in merged.columns]
+    merged = _coalesce_case_insensitive_columns(merged)
     merged = merged.drop_duplicates(subset=dedupe_subset, keep="last")
     if sort_by:
         merged = merged.sort_values(sort_by).reset_index(drop=True)

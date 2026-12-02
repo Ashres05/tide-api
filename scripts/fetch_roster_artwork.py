@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Pull artwork URLs from Snowflake for streaming roster mrelg_ids, write a CSV,
-then invoke csv_artwork_url_to_s3.py to download images into S3.
+Pull artwork URLs from Snowflake for streaming roster mrelg_ids plus
+Current-window AMG L3 titles (``amg_l3_title_weeks``), write a CSV, then
+invoke csv_artwork_url_to_s3.py to download images into S3.
 
 Usage (standalone):
   python3 scripts/fetch_roster_artwork.py                    # full pipeline
@@ -51,6 +52,47 @@ def get_roster_mrelg_ids(db_path: Path = DB_PATH) -> list[str]:
         conn.close()
     ids = [r[0] for r in rows if r[0]]
     logger.info("roster: %d mrelg_ids from %s", len(ids), db_path.name)
+    return ids
+
+
+def get_amg_l3_mrelg_ids() -> list[str]:
+    """Current-window AMG L3 titles (≤78 weeks). Non-fatal if the extract is missing."""
+    try:
+        from model.amg_l3_titles import list_title_weeks
+    except Exception:
+        logger.exception("amg_l3_title_weeks: import failed")
+        return []
+    try:
+        payload = list_title_weeks(include_forecast=False)
+    except FileNotFoundError as e:
+        logger.warning("amg_l3_title_weeks: skipped (%s)", e)
+        return []
+    except Exception:
+        logger.exception("amg_l3_title_weeks: list failed")
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for row in payload.get("titles") or []:
+        mid = str(row.get("mrelg_id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        ids.append(mid)
+    logger.info("amg_l3_title_weeks: %d mrelg_ids (as_of=%s)", len(ids), payload.get("as_of"))
+    return ids
+
+
+def collect_mrelg_ids(db_path: Path = DB_PATH) -> list[str]:
+    """Roster ∪ Current-window AMG L3, first-seen order."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for mid in get_roster_mrelg_ids(db_path) + get_amg_l3_mrelg_ids():
+        key = str(mid).strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        ids.append(key)
+    logger.info("artwork ids: %d unique (roster + amg_l3_title_weeks)", len(ids))
     return ids
 
 
@@ -128,9 +170,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         logger.info("skipping Snowflake, reusing %s", args.output_csv)
     else:
-        mrelg_ids = get_roster_mrelg_ids(args.db)
+        mrelg_ids = collect_mrelg_ids(args.db)
         if not mrelg_ids:
-            logger.warning("roster is empty, nothing to do")
+            logger.warning("roster + amg_l3_title_weeks is empty, nothing to do")
             return 0
         df = query_artwork_urls(mrelg_ids)
         if df.empty:

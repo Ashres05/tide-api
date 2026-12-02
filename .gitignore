@@ -14,6 +14,7 @@ amg_research.env
 
 # Ignore updated artifacts
 artifacts_75k/
+artifacts_amg_l3/
 archetypes_artifacts/
 
 # Ignore data
@@ -22,6 +23,7 @@ archetypes_artifacts/
 *.db-shm
 *.db-journal
 *.csv
+year_wrapped_*.json
 *.parquet
 data/
 

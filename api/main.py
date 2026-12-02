@@ -1,5 +1,6 @@
 from __future__ import annotations
 from contextlib import asynccontextmanager
+import json
 import logging
 import sys
 from pathlib import Path
@@ -297,17 +298,50 @@ def refresh_search_snapshots(
 
 
 @app.get("/v1/boot.json")
-def get_boot_json():
+def get_boot_json(year: int | None = None):
     """
     Cold-start snapshot: streaming roster + weekly stream actuals, current
     artist PPR (``ppr.artists`` / ``streaming.releases[].ppr_value``),
     marketshare actuals/weekly, and expected releases with Actual + Forecast
     weekly AE (same shape as GET /v1/releases/{id}/weekly).
 
+    ``year`` is Luminate YEAR. Omit for the live board (max YEAR). ``year=2026``
+    is the archive tab (2026-street releases + year_releases + wrapped), even
+    while 2026 is still latest. Do not alias explicit ``year=`` to the live
+    snapshot.
+
     FE should load this once at startup. Insert/edit/delete drops via
     POST/PUT/DELETE /v1/releases (live). See payload ``ui`` for the contract.
     """
-    from boot_snapshot import export_boot_json_snapshot, load_boot_json_bytes
+    from boot_snapshot import (
+        boot_payload_for_requested_year,
+        export_boot_json_snapshot,
+        load_boot_json_bytes,
+        stamp_live_boot_year_meta,
+    )
+    import luminate_year
+
+    if year is not None:
+        try:
+            y = luminate_year.resolve_year(year)
+            payload = boot_payload_for_requested_year(y)
+            body = json.dumps(
+                payload, separators=(",", ":"), default=str, allow_nan=False
+            ).encode("utf-8")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"archive boot.json failed: {e}",
+            ) from e
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={
+                "Cache-Control": "private, max-age=60, stale-while-revalidate=3600",
+            },
+        )
 
     body = load_boot_json_bytes()
     if body is None:
@@ -324,6 +358,15 @@ def get_boot_json():
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="boot.json unavailable",
         )
+    try:
+        payload = json.loads(body)
+        payload = stamp_live_boot_year_meta(payload)
+        body = json.dumps(
+            payload, separators=(",", ":"), default=str, allow_nan=False
+        ).encode("utf-8")
+    except Exception:
+        # Serve the on-disk snapshot if year meta stamp fails.
+        pass
     return Response(
         content=body,
         media_type="application/json",
@@ -651,17 +694,25 @@ def list_jobs(limit: int = 20):
 # ---------------------------------------------------------------------------
 
 @app.get("/v1/releases")
-def list_releases():
+def list_releases(year: int | None = None):
     """
     Returns a compact list of releases for dropdowns/selection.
+
+    ``year`` is Luminate YEAR. Omit for all rows. Archive tab: ``year=2026``.
 
     Response: [{"id": <int>, "album": <str>, "artist": <str>}, ...]
     """
     try:
+        if year is not None:
+            import luminate_year
+
+            luminate_year.resolve_year(year)
         return Response(
-            content=model_handler.get_all_releases_series_json(),
+            content=model_handler.get_all_releases_series_json(year=year),
             media_type="application/json",
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -847,10 +898,80 @@ def label_art(filename: str):
 
 
 @app.get("/v1/marketshare/actuals")
-def actuals_marketshare():
+def actuals_marketshare(year: int | None = None):
+    """YTD actuals for one Luminate YEAR (default: latest). ``year=2026`` is the archive tab."""
     try:
-        payload = model_handler.df_to_json(model_handler.get_marketshare_actuals())
+        payload = model_handler.df_to_json(model_handler.get_marketshare_actuals(year=year))
         return Response(content=payload, media_type="application/json")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/marketshare/year_releases")
+def year_impact_releases(
+    year: int | None = None,
+    limit: int | None = Query(
+        default=50,
+        ge=1,
+        le=100,
+        description="How many ranked titles to return (max 100).",
+    ),
+    include_weekly: bool = Query(
+        default=False,
+        description="Attach frozen YEAR Actual weekly AE to each row. Off for boot/table; use GET /v1/marketshare/year_releases/{mrelg_id} for the popup.",
+    ),
+):
+    """
+    Most-impactful Current-US titles for one Luminate YEAR, ranked by share
+    of the inverted Current pie (Σ title AE / year market AE). Default year
+    is latest. Rebuilt weekly until that YEAR is no longer latest, then frozen.
+    ``year=2026`` is the archive tab.
+    """
+    try:
+        return model_handler.get_year_impact_releases(
+            year=year, limit=limit, include_weekly=include_weekly
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/marketshare/wrapped")
+def year_wrapped(year: int | None = None):
+    """
+    AMG marketshare Wrapped for one Luminate YEAR (slides + freeze).
+    Default year is latest. Rebuilt weekly until that YEAR is no longer
+    latest, then frozen. ``year=2026`` is the archive tab.
+    ``slides`` is FE display order.
+    """
+    try:
+        return model_handler.get_year_wrapped(year=year)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/marketshare/year_releases/{mrelg_id}")
+def year_impact_release(mrelg_id: str, year: int | None = None):
+    """
+    One archive/live highlight plus frozen YEAR weekly Actual AE.
+    Use this for the AE popup — do not open the 75k editor or AMG L3
+    weekly for titles that are only on year_releases.
+    """
+    try:
+        return model_handler.get_year_impact_release(mrelg_id, year=year)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -921,14 +1042,118 @@ def marketshare_attribution(
 
 
 @app.get("/v1/marketshare/weekly")
-def weekly_marketshare(week_ending_date: str | None = None):
+def weekly_marketshare(week_ending_date: str | None = None, year: int | None = None):
+    """
+    Stitched actuals + remaining-year forecast for one Luminate YEAR
+    (default: latest). ``year=2026`` is the archive tab.
+    """
     try:
         payload = model_handler.df_to_json(
-            model_handler.get_marketshare_forecasts(week_ending_date)
+            model_handler.get_marketshare_forecasts(week_ending_date, year=year)
         )
         return Response(content=payload, media_type="application/json")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/marketshare/amg_l3_titles")
+def amg_l3_titles(
+    week_ending_date: str | None = Query(
+        default=None,
+        description="Luminate Thursday YYYY-MM-DD. Omit for the latest week in the extract.",
+    ),
+    level_3_distributor: str | None = Query(
+        default=None,
+        description="Atlantic Records | 10K Projects | 300 Entertainment.",
+    ),
+    include_duplicates: bool = Query(
+        default=False,
+        description="If true, keep nested deluxe/pack MRELGs that duplicate another title's AE.",
+    ),
+):
+    """
+    AMG Current-US L3 titles with weekly AE (floor 2,500, age ≤ 78 weeks).
+    Snapshot of one Thursday. Nested Luminate albums (same artist, nearly
+    identical weekly AE) are collapsed to the earliest first_sale unless
+    include_duplicates=true.
+    """
+    try:
+        payload = model_handler.get_amg_l3_titles(
+            week_ending_date, level_3_distributor, include_duplicates
+        )
+        return payload
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/marketshare/amg_l3_title_weeks")
+def amg_l3_title_weeks(
+    level_3_distributor: str | None = Query(
+        default=None,
+        description="Atlantic Records | 10K Projects | 300 Entertainment.",
+    ),
+    include_forecast: bool = Query(
+        default=True,
+        description="If true, stitch a simple retention tail through EOY. Display only — not inject.",
+    ),
+    include_duplicates: bool = Query(
+        default=False,
+        description="If true, keep nested deluxe/pack MRELGs that duplicate another title's AE.",
+    ),
+):
+    """
+    All Current-window (≤78 weeks) AMG L3 titles with weekly AE and L3.
+    Nested Luminate albums are collapsed (canonical = earliest first_sale)
+    so stacked AE graphs do not double-count deluxe vs original.
+    """
+    try:
+        return model_handler.get_amg_l3_title_weeks(
+            level_3_distributor, include_forecast, include_duplicates
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/marketshare/amg_l3_titles/{mrelg_id}")
+def amg_l3_title_weekly(mrelg_id: str):
+    """Weekly AE + simple EOY retention for one AMG L3 Current-window title."""
+    try:
+        return model_handler.get_amg_l3_title_weekly(mrelg_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/marketshare/weekly_amg_l3")
+def weekly_marketshare_amg_l3(week_ending_date: str | None = None, year: int | None = None):
+    """
+    AMG Current-US level-3 sidecar (Atlantic Records / 10K / 300 / Other AMG).
+    Does not change GET /v1/marketshare/weekly. Child Active_Share is of the
+    same inverted pie and sums to the AMG parent row.
+    ``year`` is Luminate YEAR (default: latest).
+    """
+    try:
+        payload = model_handler.df_to_json(
+            model_handler.get_amg_l3_forecasts(week_ending_date, year=year)
+        )
+        return Response(content=payload, media_type="application/json")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1087,6 +1312,37 @@ def global_streaming_singles_by_mrelg(mrelg_id: str, scenario: str = "Base"):
             )
         )
         return Response(content=payload, media_type="application/json")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/v1/revenue/global_streaming_by_territory/{mrelg_id}")
+def global_streaming_by_territory(
+    mrelg_id: str,
+    top_n: int = Query(
+        default=10,
+        ge=0,
+        le=50,
+        description="Countries kept in graph.points before rolling the rest into Other. 0 = no rollup.",
+    ),
+):
+    """
+    Weekly OnDemand streams by territory for the worldwide-streaming popup.
+
+    Same MRELG and week window as GET /v1/revenue/global_streaming_by_mrelg/{id}.
+    AA (worldwide total) is excluded. Actuals only — no per-country forecast.
+
+    FE: call on popup. Stacked bar from ``graph.points``:
+      X = week_ending_date, Y = streams (volume), color = country_code in
+      ``graph.sort_countries`` order. Slice label/tooltip = ``pct`` (share of
+      that week's territory total). Do not add slices to the worldwide AA
+      series. ``mix`` is window-total share (same rollup as the stack).
+      ``rows`` is the unrolled country×week actuals.
+    """
+    try:
+        return model_handler.get_global_streaming_by_territory(mrelg_id, top_n=top_n)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

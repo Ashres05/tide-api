@@ -13,7 +13,10 @@ WITH target_albums AS (
     JOIN current_dev.data.marketshare_map_icpns i ON i.mp_id = mp.mp_id
     WHERE mrg.release_type IN ('Album', 'EP', 'Single')
         AND i.level_2_distributor IS NOT NULL
-        AND mrg.compilation_type != 'Compilation'
+        AND (
+            mrg.mrelg_id IN ({VA_ALLOW_MRELG})
+            OR mrg.compilation_type != 'Compilation'
+        )
     GROUP BY ALL
 ),
 weekly_streams AS (

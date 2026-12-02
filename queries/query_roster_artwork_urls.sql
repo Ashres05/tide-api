@@ -1,5 +1,5 @@
--- Artwork URLs for streaming roster mrelg_ids via Apple Feed UPC matching.
--- Called by scripts/fetch_roster_artwork.py.
+-- Artwork URLs for streaming roster + AMG L3 Current-window mrelg_ids
+-- via Apple Feed UPC matching. Called by scripts/fetch_roster_artwork.py.
 -- {MRELG_ID_LIST} is replaced at runtime with a comma-separated quoted list.
 SELECT
     mrelg_map.mrelg_id,

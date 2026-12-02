@@ -19,7 +19,10 @@ WITH major_releases AS (
         JOIN luminate_prod.extract_s.vw_date_ds da ON da.datename = s.report_date
     WHERE
         s.country_code = 'US'
-        AND m.compilation_type = 'Non Compilation'
+        AND (
+            m.mrelg_id IN ({VA_ALLOW_MRELG})
+            OR m.compilation_type = 'Non Compilation'
+        )
         AND s.report_date >= '{MIN_WEEK_END_DATE}'
         AND da.week_end_date <= DATEADD(DAY, -1, CURRENT_DATE())
         AND s.report_date >= m.first_sale_date

@@ -8,7 +8,7 @@ Design pattern:
 
 Scopes:
   - "db"                   marketshare_data.db
-  - "csvs"                 model/data/*.csv (current_data_all, bigrelease_alist_75k_all, ytd_fiscal_revenue_by_label, monthly_share_and_qtd, monthly_share_labels, labels_*_marketshare, amg_full_*_marketshare, releases_by_q_amg_labels, attribution_mrelg_weekly, amg_week_market, amg_week_owners, amg_week_mrelgs, amg_week_labels). Excludes static 2025_revenue_catalog.csv and legacy Current_Data/alist_75k/bigreleaseflag_75k/quarterly_share_*.csv (manual S3 upload only).
+  - "csvs"                 model/data/*.csv (current_data_all, bigrelease_alist_75k_all, ytd_fiscal_revenue_by_label, monthly_share_and_qtd, monthly_share_labels, labels_*_marketshare, amg_full_*_marketshare, releases_by_q_amg_labels, attribution_mrelg_weekly, amg_week_market, amg_week_owners, amg_week_mrelgs, amg_week_labels, year_impact_index, year_impact_releases_*, year_impact_weeks_*, year_wrapped_index, frozen_chart_years, frozen_ytd_actuals_*, frozen_weekly_*, frozen_amg_l3_*) plus year_wrapped_*.json. Excludes static 2025_revenue_catalog.csv and legacy Current_Data/alist_75k/bigreleaseflag_75k/quarterly_share_*.csv (manual S3 upload only).
   - "parquets"             model/data/*.parquet (heavy; archetype/training inputs)
   - "artifacts_75k"        model/artifacts_75k/** (LGBM/Prophet/spike/df_full/sidecars)
   - "archetypes_artifacts" model/archetypes_artifacts/** (album decay + singles/ subdir; forecast serving)
@@ -95,6 +95,11 @@ _CSV_SYNC_EXCLUDE: frozenset[str] = frozenset(
 
 def _csv_sync_excluded(path: Path | str) -> bool:
     return Path(path).name in _CSV_SYNC_EXCLUDE
+
+
+def _model_data_json_included(path: Path | str) -> bool:
+    name = Path(path).name.lower()
+    return name.startswith("year_wrapped_") and name.endswith(".json")
 
 
 def _repo_root() -> Path:
@@ -272,7 +277,12 @@ def sync_artifacts_from_s3_if_configured(
                 objs.append(obj)
         return full_prefix, objs
 
-    def _sync_tree(s3_sub: str, local_rel: Path, suffix_filter: Optional[set[str]] = None) -> int:
+    def _sync_tree(
+        s3_sub: str,
+        local_rel: Path,
+        suffix_filter: Optional[set[str]] = None,
+        name_filter=None,
+    ) -> int:
         full_prefix, objs = _list_keys(s3_sub)
         if not objs:
             logger.warning("S3 pull: no objects under s3://%s/%s", bucket, full_prefix)
@@ -286,6 +296,8 @@ def sync_artifacts_from_s3_if_configured(
                 if ext not in suffix_filter:
                     continue
             basename = Path(rel).name if rel else Path(key).name
+            if name_filter is not None and not name_filter(basename):
+                continue
             if suffix_filter == {".csv"} and _csv_sync_excluded(basename):
                 logger.info(
                     "S3 pull: skip excluded csv s3://%s/%s (static; not synced by cron)",
@@ -353,6 +365,12 @@ def sync_artifacts_from_s3_if_configured(
 
     if SCOPE_CSVS in selected:
         _sync_tree("model/data/", _MODEL_DATA_REL, suffix_filter={".csv"})
+        _sync_tree(
+            "model/data/",
+            _MODEL_DATA_REL,
+            suffix_filter={".json"},
+            name_filter=_model_data_json_included,
+        )
 
     if SCOPE_PARQUETS in selected:
         _sync_tree("model/data/", _MODEL_DATA_REL, suffix_filter={".parquet"})
@@ -422,7 +440,12 @@ def sync_artifacts_to_s3_if_configured(
                 exc_info=True,
             )
 
-    def _upload_tree(local_dir: Path, s3_sub: str, suffix_filter: Optional[set[str]] = None) -> int:
+    def _upload_tree(
+        local_dir: Path,
+        s3_sub: str,
+        suffix_filter: Optional[set[str]] = None,
+        name_filter=None,
+    ) -> int:
         if not local_dir.exists():
             return 0
         n = 0
@@ -431,6 +454,8 @@ def sync_artifacts_to_s3_if_configured(
             if not fp.is_file():
                 continue
             if suffix_filter is not None and fp.suffix.lower() not in suffix_filter:
+                continue
+            if name_filter is not None and not name_filter(fp.name):
                 continue
             if suffix_filter == {".csv"} and _csv_sync_excluded(fp):
                 logger.info(
@@ -451,6 +476,12 @@ def sync_artifacts_to_s3_if_configured(
 
     if SCOPE_CSVS in selected:
         _upload_tree(root / _MODEL_DATA_REL, "model/data/", suffix_filter={".csv"})
+        _upload_tree(
+            root / _MODEL_DATA_REL,
+            "model/data/",
+            suffix_filter={".json"},
+            name_filter=_model_data_json_included,
+        )
 
     if SCOPE_PARQUETS in selected:
         _upload_tree(root / _MODEL_DATA_REL, "model/data/", suffix_filter={".parquet"})

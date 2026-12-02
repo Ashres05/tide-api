@@ -14,7 +14,10 @@ WITH target_albums AS (
         JOIN luminate_prod.extract_s.vw_mp_mrel_map_ds mp ON mp.mrel_id = ml.mrel_id
         JOIN current_dev.data.marketshare_map_icpns i ON i.mp_id = mp.mp_id
     WHERE
-        mrg.compilation_type = 'Non Compilation'
+        (
+            mrg.mrelg_id IN ({VA_ALLOW_MRELG})
+            OR mrg.compilation_type = 'Non Compilation'
+        )
         AND mrg.first_sale_date BETWEEN '2018-01-01'
         AND DATEADD(MONTH, -3, CURRENT_DATE())
     GROUP BY

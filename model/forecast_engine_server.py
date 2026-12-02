@@ -221,6 +221,7 @@ class ForecastEngine:
             artifacts_streams_singles=self.artifacts_streams_singles,
             artifacts_sales_singles=self.artifacts_sales_singles,
             artifacts_songs_singles=self.artifacts_songs_singles,
+            forecast_year=kwargs.get("forecast_year"),
         )
         return {
             "unified_ytd": _df_to_records(df_out),

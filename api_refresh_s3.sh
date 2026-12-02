@@ -14,9 +14,15 @@
 # Search snapshots (12M) are NOT part of this job.
 # Heavy parquets are skipped by default — call /v1/data/refresh_model when
 # those need rebuilding. Quarterly-share CSVs (bi_sandbox) are best-effort.
+#
+# After a successful job, restart tide-api so trainer / cache RAM from the
+# in-process weekly run is released. Set SKIP_RESTART=1 to poll only.
 set -euo pipefail
 API_URL="${API_URL:-http://127.0.0.1:8000}"
 POLL_SEC="${POLL_SEC:-30}"
+SKIP_RESTART="${SKIP_RESTART:-}"
+SERVICE="${SERVICE:-tide-api}"
+HEALTH_WAIT="${HEALTH_WAIT:-90}"
 # Train + backfill + prewarm + boot. 90m timed out 2026-08-24 during prewarm;
 # 3h timed out 2026-09-14 while backfill→update_sqlite was still rebuilding
 # search (now skipped on that path). 5h is a safety net for a cold prewarm of
@@ -27,6 +33,22 @@ HDR=()
 [[ -n "${API_KEY:-}" ]] && HDR=(-H "X-API-Key: ${API_KEY}")
 ts() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 log() { echo "[$(ts)] $*"; }
+
+restart_api() {
+  [[ -n "$SKIP_RESTART" ]] && { log "SKIP_RESTART set; not recycling $SERVICE"; return 0; }
+  log "restarting $SERVICE to drop weekly RAM"
+  sudo systemctl restart "$SERVICE"
+  local deadline=$(( $(date +%s) + HEALTH_WAIT ))
+  while (( $(date +%s) < deadline )); do
+    if curl -fsS "${HDR[@]}" "$API_URL/health" >/dev/null 2>&1; then
+      log "$SERVICE healthy after restart"
+      return 0
+    fi
+    sleep 2
+  done
+  log "ERROR $SERVICE did not become healthy within ${HEALTH_WAIT}s"
+  return 5
+}
 
 if [[ -z "${JOB_ID:-}" ]]; then
   log "POST $API_URL/v1/data/refresh_weekly"
@@ -86,6 +108,7 @@ print(
         boot.get("s3_uri"),
     )
 )' || exit $?
+      restart_api || exit $?
       exit 0
       ;;
     failed) log "FAILED: $JOB_JSON"; exit 3 ;;

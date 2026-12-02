@@ -20,6 +20,12 @@ Do not sum TARGET_LABELS as the pie. AMG is the parent of Atlantic Records /
 Serving: GET /v1/marketshare/attribution — driver-aware title order, ui.lead
 flags, coverage_same_sign + coverage_mover_same_sign (clipped at 1).
 Facets filter mrelgs/labels only; week decomp is always full-market.
+own_up / amg_up (and the down pair) are rewritten at serve time when the
+dual gate named no same-sign subject mover — do not headline “title gains”
+from a down-anchor. Published `ui.driver` stays a token the dashboard
+already renders (`held` when share rose on a smaller market; otherwise the
+CSV driver). Do not publish `mix`: it has never shipped (0/80 weeks) and
+the frontend maps it to “Unavailable for this week”.
 """
 
 from __future__ import annotations
@@ -83,6 +89,7 @@ CONFIG = {
     "tau_level_by_owner": dict(TAU_LEVEL_BY_OWNER),
     "min_ae": MIN_AE,
     "current_age_months": CURRENT_AGE_MONTHS,
+    "residual_fill": True,
 }
 
 # Frontend copy + sort. Facets never change these strings.
@@ -127,6 +134,11 @@ DRIVER_UI: dict[str, dict[str, str]] = {
         "lead_rule": "abs_d_market_bps",
         "sort": "|d_market_bps| descending",
     },
+    "diffuse": {
+        "headline": "AMG share moved on many small titles",
+        "lead_rule": "non_subject_movers",
+        "sort": "non-subject movers first; subject named titles stay in Also (never lead with an opposite-sign anchor)",
+    },
     "na": {
         "headline": "Not enough lag to classify this week",
         "lead_rule": "abs_d_market_bps",
@@ -134,12 +146,31 @@ DRIVER_UI: dict[str, dict[str, str]] = {
     },
 }
 
+OWN_UP_DRIVERS = frozenset({"amg_up", "own_up"})
+OWN_DOWN_DRIVERS = frozenset({"amg_down", "own_down"})
+
 
 def tau_level_for(owner_label: str) -> int:
     return int(TAU_LEVEL_BY_OWNER.get(str(owner_label), TAU_LEVEL_BPS))
 
 
-def headline_for(driver: str, owner_label: str) -> str:
+def _finite(val: Any) -> float | None:
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(x):
+        return None
+    return x
+
+
+def headline_for(
+    driver: str,
+    owner_label: str,
+    *,
+    d_share: Any = None,
+    d_market_ae: Any = None,
+) -> str:
     name = owner_label
     if driver == "outgrown":
         return f"{name} volume is up; share is down because the pie grew faster"
@@ -157,7 +188,123 @@ def headline_for(driver: str, owner_label: str) -> str:
         return f"Market contracted; {name} share moved with the fade"
     if driver == "na":
         return "Not enough lag to classify this week"
+    if driver == "diffuse":
+        share = _finite(d_share)
+        market = _finite(d_market_ae)
+        if market is not None and market < 0:
+            market_note = "; the market also faded"
+        elif market is not None and market > 0:
+            market_note = "; the market also grew"
+        else:
+            market_note = ""
+        if share is not None and share > 0:
+            return f"{name} share rose on many small titles{market_note}"
+        if share is not None and share < 0:
+            return f"{name} share fell on many small titles{market_note}"
+        return f"{name} share moved on many small titles{market_note}"
     return f"Mixed own vs market effects for {name}"
+
+
+def _n_same_sign_subject_movers(
+    titles: pd.DataFrame,
+    subject: str,
+    sign: int,
+) -> int:
+    if titles is None or titles.empty:
+        return 0
+    owner = titles["owner_label"].astype(str) == str(subject)
+    mover = titles["gate"].astype(str).isin(["mover", "both"])
+    d = pd.to_numeric(titles["d_market_bps"], errors="coerce")
+    if sign > 0:
+        hit = owner & mover & (d > 0)
+    else:
+        hit = owner & mover & (d < 0)
+    return int(hit.fillna(False).sum())
+
+
+def reconcile_stolen_other_up(
+    driver: str,
+    rec: dict[str, Any],
+    owner_label: str,
+) -> str:
+    """other_up is a pie-composition test, not an owner story.
+
+    classify_driver copies the AMG rule onto every panel label: share down
+    and Other ΔAE > rest-of-panel ΔAE. When the eight shrink and Other is
+    the only segment up, every declining label gets other_up even if that
+    label's own AE drop is what moved share (IGA 2026-10-22: −28k AE /
+    −50 bp, own −60 bp vs market +9 bp).
+    """
+    if str(driver) != "other_up":
+        return driver
+    d_ae = _finite(rec.get("d_ae"))
+    d_share = _finite(rec.get("d_share"))
+    own = _finite(rec.get("own_effect_bps"))
+    mkt_fx = _finite(rec.get("market_effect_bps"))
+    if (
+        d_ae is not None
+        and d_ae < 0
+        and d_share is not None
+        and d_share < 0
+        and own is not None
+        and mkt_fx is not None
+        and abs(own) >= abs(mkt_fx)
+    ):
+        return "amg_down" if owner_label == AMG else "own_down"
+    return driver
+
+
+def reconcile_own_driver(
+    driver: str,
+    titles: pd.DataFrame,
+    subject: str,
+) -> str:
+    """Drop own_up / own_down when the dual gate named no same-sign mover.
+
+    classify_driver looks at owner totals only. A week can be amg_up from
+    +12k AMG AE while every named AMG title is a down-anchor under τΔ 25 bp.
+    Serve-time rewrite to `diffuse` so the headline cannot say “title
+    gains” and Lead cannot be that down-anchor. `_publish_driver` then
+    maps `diffuse` onto a frontend-known token (not mix).
+    """
+    token = str(driver or "mix")
+    if token in OWN_UP_DRIVERS:
+        sign = 1
+    elif token in OWN_DOWN_DRIVERS:
+        sign = -1
+    else:
+        return token
+    if _n_same_sign_subject_movers(titles, subject, sign) > 0:
+        return token
+    return "diffuse"
+
+
+def _publish_driver(
+    driver: str,
+    csv_driver: str = "held",
+    *,
+    d_share: Any = None,
+    d_market_ae: Any = None,
+) -> str:
+    """Map the internal driver onto a token the dashboard already renders.
+
+    The Vercel UI keys headlines off `ui.driver` (it showed “AMG share rose
+    on title gains” even though the API sent “AMG title gains”). `mix` has
+    never appeared in the CSV (0/80 weeks) and falls through to
+    “Unavailable for this week”. Prefer `held` when share rose because the
+    market faded; otherwise keep the classified token so the section stays
+    visible. Title order still follows the internal `diffuse` annotate.
+    """
+    if driver != "diffuse":
+        return driver
+    share = _finite(d_share)
+    market = _finite(d_market_ae)
+    if share is not None and share > 0 and market is not None and market < 0:
+        return "held"
+    token = str(csv_driver or "held")
+    if token == "mix":
+        return "held"
+    return token
 
 
 def _owner_driver_token(driver: str, owner_label: str) -> str:
@@ -181,6 +328,7 @@ _week_cache: dict[_CacheKey, pd.DataFrame] = {}
 _owner_cache: dict[_CacheKey, pd.DataFrame] = {}
 _mrelg_cache: dict[_CacheKey, pd.DataFrame] = {}
 _label_cache: dict[_CacheKey, pd.DataFrame] = {}
+_prep_cache: dict[_CacheKey, pd.DataFrame] = {}
 
 
 def clear_cache() -> None:
@@ -189,6 +337,7 @@ def clear_cache() -> None:
         _owner_cache.clear()
         _mrelg_cache.clear()
         _label_cache.clear()
+        _prep_cache.clear()
 
 
 def cold_start_min_week() -> str:
@@ -830,6 +979,80 @@ def load_week_labels() -> pd.DataFrame:
     return _cached_csv(WEEK_LABELS_CSV, _label_cache)
 
 
+def load_prepped_mrelg() -> pd.DataFrame:
+    """Current-window MRELG floor with ΔAE. Cached; used for residual fill."""
+    if not MRELG_FLOOR_CSV.is_file():
+        raise FileNotFoundError(
+            f"{MRELG_FLOOR_CSV.name} not found; run refresh_data / change_attribution"
+        )
+    key = _CacheKey(*_file_sig(MRELG_FLOOR_CSV))
+    with _cache_lock:
+        hit = _prep_cache.get(key)
+        if hit is not None:
+            return hit.copy()
+    prepped = prep_mrelg(pd.read_csv(MRELG_FLOOR_CSV))
+    with _cache_lock:
+        _prep_cache[key] = prepped
+    return prepped.copy()
+
+
+def _residual_mrelgs(
+    week_end_date: str,
+    *,
+    subject: str,
+    sign: int,
+    market_ae: float,
+    named_ids: set[str],
+) -> pd.DataFrame:
+    """Same-sign subject titles under τΔ. Same Current cut as dual-gate."""
+    empty = pd.DataFrame()
+    if market_ae is None or float(market_ae) <= 0 or sign == 0:
+        return empty
+    try:
+        prep = load_prepped_mrelg()
+    except FileNotFoundError:
+        return empty
+    wk = pd.to_datetime(week_end_date, errors="coerce")
+    if pd.isna(wk):
+        return empty
+    df = prep[prep["WEEK_END_DATE"] == wk].copy()
+    if df.empty:
+        return empty
+    df = df[df["OWNER_LABEL"].astype(str) == str(subject)]
+    d = pd.to_numeric(df["DELTA_AE"], errors="coerce")
+    if sign > 0:
+        df = df[d > 0]
+    else:
+        df = df[d < 0]
+    df = df[~df["MRELG_ID"].astype(str).isin(named_ids)]
+    if df.empty:
+        return empty
+    mkt = float(market_ae)
+    return pd.DataFrame(
+        {
+            "week_end_date": week_end_date,
+            "mrelg_id": df["MRELG_ID"].astype(str).to_numpy(),
+            "title": df["TITLE"].to_numpy(),
+            "artist": df["ARTIST"].to_numpy(),
+            "owner_label": df["OWNER_LABEL"].to_numpy(),
+            "level_2_distributor": df["LEVEL_2_DISTRIBUTOR"].to_numpy(),
+            "level_3_distributor": df["LEVEL_3_DISTRIBUTOR"].to_numpy(),
+            "in_panel": df["IN_PANEL"].astype(bool).to_numpy(),
+            "is_amg": df["IS_AMG"].astype(bool).to_numpy(),
+            "ae": pd.to_numeric(df["AE"], errors="coerce").to_numpy(),
+            "prev_ae": pd.to_numeric(df["PREV_AE"], errors="coerce").to_numpy(),
+            "delta_ae": pd.to_numeric(df["DELTA_AE"], errors="coerce").to_numpy(),
+            "is_new": df["IS_NEW"].astype(bool).to_numpy(),
+            "first_sale_date": _iso(df["FIRST_SALE_DATE"]).to_numpy(),
+            "ae_share_bps": (pd.to_numeric(df["AE"], errors="coerce") / mkt * 10000.0).to_numpy(),
+            "d_market_bps": (
+                pd.to_numeric(df["DELTA_AE"], errors="coerce") / mkt * 10000.0
+            ).to_numpy(),
+            "gate": "residual",
+        }
+    ).reset_index(drop=True)
+
+
 def _records(df: pd.DataFrame) -> list[dict[str, Any]]:
     if df.empty:
         return []
@@ -896,7 +1119,18 @@ def annotate_titles_for_driver(
         lead = pri == 0
         sec = -abs_d
     elif driver in ("amg_up", "amg_down", "own_up", "own_down"):
-        pri = np.where(is_subject & mover, 0, np.where(mover, 1, 2))
+        want_up = driver in ("amg_up", "own_up")
+        same = is_subject & mover & (
+            (df["d_market_bps"] > 0) if want_up else (df["d_market_bps"] < 0)
+        )
+        pri = np.where(same, 0, np.where(is_subject, 1, 2))
+        lead = pri == 0
+        sec = -abs_d
+    elif driver == "diffuse":
+        # Residual: no same-sign gated mover. Small same-sign titles
+        # (gate=residual) are the proof; opposite-sign anchors stay in Also.
+        residual = is_subject & df["gate"].astype(str).eq("residual")
+        pri = np.where(residual, 0, np.where(is_subject, 1, 2))
         lead = pri == 0
         sec = -abs_d
     elif driver == "market_down":
@@ -973,26 +1207,57 @@ def query_week_pack(
     weeks["week_end_date"] = weeks["week_end_date"].astype(str)
     available = sorted(weeks["week_end_date"].unique().tolist())
     want = (week_end_date or available[-1]).strip()
+    # Pie weekly includes Forecast Thursdays past the floor. The dashboard
+    # keys “Why share moved” off this week and maps 400 / unknown driver to
+    # “Unavailable for this week”. Serve the last complete Actual instead.
+    if want > available[-1]:
+        want = available[-1]
     week_rows = weeks[weeks["week_end_date"] == want]
     if week_rows.empty:
         raise ValueError(f"no attribution week {want}; have {available[0]} … {available[-1]}")
     week = _records(week_rows)[0]
-    driver = str(week.get("driver") or "mix")
-    copy = DRIVER_UI.get(driver, DRIVER_UI["mix"])
-    ui = {
-        "driver": driver,
-        "headline": copy["headline"],
-        "lead_rule": copy["lead_rule"],
-        "sort": copy["sort"],
-        "facet_note": empty_ui["facet_note"],
-    }
+    csv_driver = str(week.get("driver") or "mix")
 
     mrelgs = load_week_mrelgs()
     labels = load_week_labels()
     mrelgs["week_end_date"] = mrelgs["week_end_date"].astype(str)
     labels["week_end_date"] = labels["week_end_date"].astype(str)
+    titles_raw = mrelgs[mrelgs["week_end_date"] == want].copy()
+    driver = reconcile_own_driver(csv_driver, titles_raw, AMG)
+    if driver == "diffuse":
+        sign = 1 if csv_driver in OWN_UP_DRIVERS else -1
+        named = set(titles_raw["mrelg_id"].astype(str)) if not titles_raw.empty else set()
+        extra = _residual_mrelgs(
+            want,
+            subject=AMG,
+            sign=sign,
+            market_ae=week.get("market_ae"),
+            named_ids=named,
+        )
+        if not extra.empty:
+            titles_raw = pd.concat([titles_raw, extra], ignore_index=True)
+    pub = _publish_driver(
+        driver,
+        csv_driver,
+        d_share=week.get("d_share"),
+        d_market_ae=week.get("d_market_ae"),
+    )
+    week["driver"] = pub
+    copy = DRIVER_UI.get(pub, DRIVER_UI["held"])
+    ui = {
+        "driver": pub,
+        "headline": headline_for(
+            driver,
+            AMG,
+            d_share=week.get("d_share"),
+            d_market_ae=week.get("d_market_ae"),
+        ),
+        "lead_rule": copy["lead_rule"],
+        "sort": copy["sort"],
+        "facet_note": empty_ui["facet_note"],
+    }
     titles = annotate_titles_for_driver(
-        mrelgs[mrelgs["week_end_date"] == want].copy(),
+        titles_raw,
         driver,
         subject_owner=AMG,
     )
@@ -1028,11 +1293,25 @@ def query_week_pack(
     if not owners_df.empty:
         owners_df["week_end_date"] = owners_df["week_end_date"].astype(str)
         own_rows = owners_df[owners_df["week_end_date"] == want].copy()
-        base = mrelgs[mrelgs["week_end_date"] == want].copy()
+        base = titles_raw.copy()
         for rec in _records(own_rows):
             lab_name = str(rec.get("owner_label") or "")
-            drv = str(rec.get("driver") or "mix")
-            rec["headline"] = headline_for(drv, lab_name)
+            csv_drv = reconcile_stolen_other_up(
+                str(rec.get("driver") or "mix"), rec, lab_name
+            )
+            drv = reconcile_own_driver(csv_drv, base, lab_name)
+            rec["driver"] = _publish_driver(
+                drv,
+                csv_drv,
+                d_share=rec.get("d_share"),
+                d_market_ae=week.get("d_market_ae"),
+            )
+            rec["headline"] = headline_for(
+                drv,
+                lab_name,
+                d_share=rec.get("d_share"),
+                d_market_ae=week.get("d_market_ae"),
+            )
             rec["tag"] = "amg" if lab_name == AMG else "panel"
             annotated = annotate_titles_for_driver(
                 base.copy(), drv, subject_owner=lab_name

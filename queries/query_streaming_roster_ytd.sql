@@ -34,9 +34,14 @@ WITH mrelg_map AS (
         JOIN luminate_prod.extract_s.vw_mp_mrel_map_ds m ON m.mp_id = i.mp_id
         JOIN luminate_prod.extract_s.vw_mrel_mrelg_map_ds mm ON mm.mrel_id = m.mrel_id
         JOIN luminate_prod.extract_s.vw_musical_release_group_ds mrelg ON mrelg.mrelg_id = mm.mrelg_id
-        AND mrelg.compilation_type != 'Compilation'
         AND mrelg.release_type IN ('Album', 'Single', 'EP')
-        AND mrelg.display_artist NOT IN ('VARIOUS', 'VARIOUS ARTISTS', 'Various Artists')
+        AND (
+            mrelg.mrelg_id IN ({VA_ALLOW_MRELG})
+            OR (
+                mrelg.compilation_type != 'Compilation'
+                AND mrelg.display_artist NOT IN ('VARIOUS', 'VARIOUS ARTISTS', 'Various Artists')
+            )
+        )
     WHERE
         i.is_current = TRUE
         AND (

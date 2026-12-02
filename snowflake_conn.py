@@ -189,6 +189,12 @@ _SQL_CACHE: dict[str, str] = {}
 _SQL_CACHE_LOCK = threading.Lock()
 
 
+def clear_sql_cache() -> None:
+    """Drop cached query files so the next load_sql reads from disk."""
+    with _SQL_CACHE_LOCK:
+        _SQL_CACHE.clear()
+
+
 def load_sql(file_name: str) -> str:
     """Takes file name and goes into the queries folder to return the file as text."""
     with _SQL_CACHE_LOCK:
@@ -197,6 +203,10 @@ def load_sql(file_name: str) -> str:
             return cached
     current_dir = Path(__file__).parent
     text = (current_dir / "queries" / file_name).read_text(encoding="utf-8")
+    if "{VA_ALLOW_MRELG}" in text:
+        from model.va_allowlist import va_allow_sql
+
+        text = text.replace("{VA_ALLOW_MRELG}", va_allow_sql())
     with _SQL_CACHE_LOCK:
         _SQL_CACHE[file_name] = text
     return text

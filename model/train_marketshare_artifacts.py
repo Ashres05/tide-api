@@ -57,6 +57,7 @@ from .marketshare_labels import (
     WEEK_END_COL,
     assert_label_maps_complete,
 )
+import luminate_year
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -338,9 +339,11 @@ def conformal_e80_2026(
     df_model: pd.DataFrame,
     production_lgbm: lgb.LGBMRegressor,
     production_prophet_models: Dict[str, Any],
-    forecast_year: int = 2026,
+    forecast_year: int | None = None,
 ) -> float:
-    backtest_raw = df_model[df_model["Week Ending Date"] >= "2025-11-01"].copy()
+    fy = int(forecast_year) if forecast_year is not None else luminate_year.latest_year()
+    backtest_start = pd.Timestamp(year=fy - 1, month=11, day=1)
+    backtest_raw = df_model[df_model["Week Ending Date"] >= backtest_start].copy()
     backtest_raw = backtest_raw[backtest_raw["Owner"].isin(TARGET_LABELS)].sort_values(
         ["Owner", "Week Ending Date"]
     )
@@ -352,7 +355,7 @@ def conformal_e80_2026(
             continue
         df_label = backtest_raw[backtest_raw["Owner"] == label].copy()
 
-        df_label = df_label[forecast_year_row_mask(df_label, forecast_year)].dropna()
+        df_label = df_label[forecast_year_row_mask(df_label, fy)].dropna()
         if df_label.empty:
             continue
 
@@ -892,8 +895,18 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Train and export 75k marketshare artifacts.")
     p.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parent / "Data")
     p.add_argument("--artifacts-dir", type=Path, default=Path(__file__).resolve().parent / "artifacts_75k")
-    p.add_argument("--end-of-year", type=str, default="2026-12-31")
-    p.add_argument("--forecast-year", type=int, default=2026)
+    p.add_argument(
+        "--end-of-year",
+        type=str,
+        default=None,
+        help="Last Thursday of the Luminate year (default: derived from current_data_all YEAR)",
+    )
+    p.add_argument(
+        "--forecast-year",
+        type=int,
+        default=None,
+        help="Luminate YEAR to train (default: max YEAR in current_data_all)",
+    )
     args = p.parse_args()
 
     data_dir = args.data_dir.expanduser().resolve()
@@ -906,18 +919,22 @@ def main() -> None:
 
     df_model = prepare_df_model(wk_minus)
     production_lgbm, production_prophet_models = train_lgbm_prophet(df_model)
+    forecast_year = (
+        int(args.forecast_year) if args.forecast_year is not None else luminate_year.latest_year()
+    )
+    end_of_year = args.end_of_year or luminate_year.year_end_iso(forecast_year)
     e80 = conformal_e80_2026(
-        df_model, production_lgbm, production_prophet_models, forecast_year=args.forecast_year
+        df_model, production_lgbm, production_prophet_models, forecast_year=forecast_year
     )
     e_score = e80
     logger.info("Conformal 80th percentile E: %.4f (used as E_score for YTD bands)", e_score)
 
     future_label_df, future_market_volumes = forecast_baseline_future(
-        df_model, weekly_labels, production_lgbm, production_prophet_models, args.end_of_year
+        df_model, weekly_labels, production_lgbm, production_prophet_models, end_of_year
     )
     final_forecast = pd.merge(future_label_df, future_market_volumes, on="Week Ending Date", how="inner")
 
-    df_2026_base = wk_minus[forecast_year_row_mask(wk_minus, args.forecast_year)].copy()
+    df_2026_base = wk_minus[forecast_year_row_mask(wk_minus, forecast_year)].copy()
     df_2026_base = df_2026_base[df_2026_base["Owner"].isin(TARGET_LABELS)].sort_values(
         ["Owner", "Week Ending Date"]
     ).reset_index(drop=True)
@@ -959,12 +976,15 @@ def main() -> None:
     market_model.fit(market_prophet_train.dropna())
     last_date = pd.to_datetime(df_model["Week Ending Date"].max())
     remaining_weeks = pd.date_range(
-        start=last_date + pd.Timedelta(days=7), end=pd.to_datetime(args.end_of_year), freq="W-THU"
+        start=last_date + pd.Timedelta(days=7), end=pd.to_datetime(end_of_year), freq="W-THU"
     )
-    full_fc = market_model.predict(pd.DataFrame({"ds": remaining_weeks}))
+    if len(remaining_weeks) == 0:
+        full_fc = pd.DataFrame({"ds": pd.DatetimeIndex([]), "yhat": pd.Series(dtype=float)})
+    else:
+        full_fc = market_model.predict(pd.DataFrame({"ds": remaining_weeks}))
     df_full = attach_total_market_volume(df_full, weekly_labels, full_fc[["ds", "yhat"]])
 
-    actuals_2026 = build_actuals_2026(weekly_labels, forecast_year=args.forecast_year)
+    actuals_2026 = build_actuals_2026(weekly_labels, forecast_year=forecast_year)
 
     ae_parquet = data_dir / "streams_product_songs_ae_compressed.parquet"
     artist_dna_lookup: Dict[str, Dict[int, float]] = {}
@@ -1115,13 +1135,16 @@ def train_artifacts_main(*, csv_only: bool = False) -> None:
     files. Full parquet + archetype pipeline: call with ``csv_only=False`` or
     use ``/v1/data/refresh_model`` + a full ``refresh_data`` train.
     """
-    # --- Hardcoded Configuration ---
     base_path = Path(__file__).resolve().parent
     data_dir = (base_path / "data").expanduser().resolve()
     art_dir = (base_path / "artifacts_75k").expanduser().resolve()
-    end_of_year = "2026-12-31"
-    forecast_year = 2026
-    # -------------------------------
+    forecast_year = luminate_year.latest_year()
+    end_of_year = luminate_year.year_end_iso(forecast_year)
+    logger.info(
+        "train_artifacts_main: Luminate YEAR=%s end_of_year=%s (from current_data_all)",
+        forecast_year,
+        end_of_year,
+    )
     
     art_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1186,7 +1209,10 @@ def train_artifacts_main(*, csv_only: bool = False) -> None:
     remaining_weeks = pd.date_range(
         start=last_date + pd.Timedelta(days=7), end=pd.to_datetime(end_of_year), freq="W-THU"
     )
-    full_fc = market_model.predict(pd.DataFrame({"ds": remaining_weeks}))
+    if len(remaining_weeks) == 0:
+        full_fc = pd.DataFrame({"ds": pd.DatetimeIndex([]), "yhat": pd.Series(dtype=float)})
+    else:
+        full_fc = market_model.predict(pd.DataFrame({"ds": remaining_weeks}))
     df_full = attach_total_market_volume(df_full, weekly_labels, full_fc[["ds", "yhat"]])
 
     actuals_2026 = build_actuals_2026(weekly_labels, forecast_year=forecast_year)

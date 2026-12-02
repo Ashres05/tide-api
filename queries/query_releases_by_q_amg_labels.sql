@@ -26,7 +26,10 @@ SELECT
 FROM luminate_prod.extract_s.vw_musical_release_group_ds m
 JOIN all_releases t
     ON t.mrelg_id = m.mrelg_id
-WHERE m.compilation_type = 'Non Compilation'
+WHERE (
+    m.mrelg_id IN ({VA_ALLOW_MRELG})
+    OR m.compilation_type = 'Non Compilation'
+)
   AND m.first_sale_date > '{MIN_FIRST_SALE_DATE}'
   AND m.first_sale_date <= CURRENT_DATE()
 ORDER BY

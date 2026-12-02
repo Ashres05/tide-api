@@ -14,6 +14,11 @@ Cold start (almost instantaneous — one fetch):
     ppr.by_release           — collab rows (MRELG_ID + each Main Artist)
     marketshare.actuals      — same shape as GET /v1/marketshare/actuals
     marketshare.weekly       — same shape as GET /v1/marketshare/weekly (full year)
+    marketshare.chart_year / available_years
+    GET /v1/boot.json?year=2026 — archive tab (frozen 2026 actuals + 2026-street releases
+                              + marketshare.year_releases + marketshare.wrapped)
+    marketshare.year_releases — top Current-pie titles (GET /v1/marketshare/year_releases)
+    marketshare.wrapped       — AMG YEAR Wrapped (GET /v1/marketshare/wrapped)
     releases.items[]         — expected/backfill drops + weekly Actual + Forecast
                               (same shape as GET /v1/releases/{id}/weekly)
 
@@ -35,7 +40,8 @@ After insert/edit/delete the FE should:
 Boot snapshot sources:
   streaming.weekly_streams  ← MARKETSHARE_WEEKLY_GLOBAL_STREAMS (actuals only)
   releases.weekly           ← get_release_forecasts (Actual + Forecast album units)
-  marketshare.*             ← get_marketshare_actuals / get_marketshare_forecasts
+    marketshare.*             ← get_marketshare_actuals / get_marketshare_forecasts
+    marketshare.amg_l3        ← get_amg_l3_forecasts (sidecar; not TARGET_LABELS)
 """
 
 from __future__ import annotations
@@ -67,7 +73,10 @@ UI_CONTRACT: Dict[str, Any] = {
             "ppr.artists / ppr.by_release (current artist PPR)",
             "marketshare.actuals",
             "marketshare.weekly",
-            "releases.items (+ weekly Actual + Forecast album units)",
+            "marketshare.amg_l3 (AMG L3 sidecar; GET /v1/marketshare/weekly_amg_l3)",
+            "marketshare.year_releases (top Current-pie titles; GET /v1/marketshare/year_releases)",
+            "marketshare.wrapped (AMG YEAR Wrapped; GET /v1/marketshare/wrapped)",
+            "releases.items (+ weekly Actual + Forecast album units; AMG-only level_3_distributor)",
         ],
     },
     "live_mutations": {
@@ -212,7 +221,7 @@ def _weekly_rows_from_metrics(release_id: int) -> List[dict]:
     return weekly
 
 
-def _weekly_from_release_forecasts(release_id: int) -> List[dict]:
+def _weekly_from_release_forecasts(release_id: int, year: Optional[int] = None) -> List[dict]:
     """
     Same payload as GET /v1/releases/{id}/weekly — Actual + Forecast album units.
 
@@ -222,7 +231,7 @@ def _weekly_from_release_forecasts(release_id: int) -> List[dict]:
     import model_handler
 
     try:
-        df = model_handler.get_release_forecasts(int(release_id))
+        df = model_handler.get_release_forecasts(int(release_id), year=year)
     except Exception:
         logger.exception(
             "boot releases: get_release_forecasts failed for id=%s; using Actual-only",
@@ -241,14 +250,17 @@ def release_boot_item_from_row(
     row: sqlite3.Row,
     *,
     weekly: Optional[List[dict]] = None,
+    l3_map: Optional[Dict[str, str]] = None,
 ) -> dict:
     """
     One EXPECTED_RELEASES row → boot ``releases.items[]`` shape.
 
     Enough for cold-start lists/charts; editor may still call GET /v1/releases/{id}.
+    ``level_3_distributor`` is AMG-only (Atlantic Records / 10K / 300 / Other AMG).
     """
     rid = _row_get(row, "RELEASE_ID")
     mrelg = str(_row_get(row, "MRELG_ID") or "").strip()
+    label_name = str(_row_get(row, "LABEL_NAME") or "").strip()
     product_type = str(_row_get(row, "PRODUCT_TYPE") or "").strip()
     cluster_raw = _row_get(row, "CLUSTER")
     cluster: Optional[int]
@@ -257,11 +269,20 @@ def release_boot_item_from_row(
     except (TypeError, ValueError):
         cluster = None
 
+    level_3: Optional[str] = None
+    try:
+        from model.amg_l3 import level_3_distributor_for_expected
+
+        level_3 = level_3_distributor_for_expected(mrelg, label_name, l3_map)
+    except Exception:
+        logger.exception("boot release: AMG L3 lookup failed mrelg=%s", mrelg)
+
     return {
         "id": int(rid) if rid is not None else None,
         "album": str(_row_get(row, "TITLE") or "").strip(),
         "artist": str(_row_get(row, "ARTIST") or "").strip(),
-        "label_name": str(_row_get(row, "LABEL_NAME") or "").strip(),
+        "label_name": label_name,
+        "level_3_distributor": level_3,
         "release_date": (
             str(_row_get(row, "RELEASE_DATE")).split(" ")[0][:10]
             if _row_get(row, "RELEASE_DATE") is not None
@@ -307,11 +328,25 @@ def release_boot_item_by_id(release_id: int) -> dict:
     return release_boot_item_from_row(row, weekly=weekly)
 
 
-def build_streaming_section() -> dict:
-    """Roster rows + SQLite weekly worldwide streams (no Snowflake / no forecast)."""
+def build_streaming_section(year: Optional[int] = None) -> dict:
+    """Roster rows + SQLite weekly worldwide streams (no Snowflake / no forecast).
+
+    Default / latest YEAR: full 78-week Current window. Archive year: street
+    in that Luminate YEAR. Never deletes STREAMING_ROSTER_2026.
+    """
     import model_handler
+    import luminate_year
 
     roster = model_handler.get_streaming_roster_2026()
+    if year is not None:
+        latest = luminate_year.latest_year()
+        roster = [
+            r
+            for r in roster
+            if luminate_year.release_on_year_board(
+                r.get("RELEASE_DATE"), int(year), latest=latest
+            )
+        ]
     mrelg_ids = [
         str(r.get("MRELG_ID") or "").strip()
         for r in roster
@@ -370,16 +405,41 @@ def build_streaming_section() -> dict:
     return {"count": len(releases), "releases": releases}
 
 
-def build_marketshare_section() -> dict:
+def build_marketshare_section(year: Optional[int] = None) -> dict:
     """YTD actuals + full-year weekly (actuals stitched + forecast) from existing APIs."""
     import model_handler
+    import luminate_year
 
-    actuals = _records_from_df(model_handler.get_marketshare_actuals())
-    weekly = _records_from_df(model_handler.get_marketshare_forecasts())
-    return {"actuals": actuals, "weekly": weekly}
+    y = luminate_year.resolve_year(year)
+    actuals = _records_from_df(model_handler.get_marketshare_actuals(year=y))
+    weekly = _records_from_df(model_handler.get_marketshare_forecasts(year=y))
+    try:
+        amg_l3 = _records_from_df(model_handler.get_amg_l3_forecasts(year=y))
+    except Exception:
+        logger.exception("boot marketshare: amg_l3 sidecar failed; omitting key")
+        amg_l3 = []
+    try:
+        year_releases = model_handler.get_year_impact_releases(year=y)
+    except Exception:
+        logger.exception("boot marketshare: year_releases failed; omitting key")
+        year_releases = {"year": y, "count": 0, "releases": []}
+    try:
+        wrapped = model_handler.get_year_wrapped(year=y)
+    except Exception:
+        logger.exception("boot marketshare: wrapped failed; omitting key")
+        wrapped = {"year": y, "slides": [], "finalized": False}
+    return {
+        "chart_year": y,
+        "available_years": luminate_year.available_years(),
+        "actuals": actuals,
+        "weekly": weekly,
+        "amg_l3": amg_l3,
+        "year_releases": year_releases,
+        "wrapped": wrapped,
+    }
 
 
-def build_releases_section() -> dict:
+def build_releases_section(year: Optional[int] = None) -> dict:
     """
     EXPECTED_RELEASES (backfill + manual drops) + weekly Actual + Forecast.
 
@@ -396,22 +456,40 @@ def build_releases_section() -> dict:
         )
 
     rows = model_handler._get_all_release_rows()
+    import luminate_year
+
+    y = luminate_year.resolve_year(year)
+    latest = luminate_year.latest_year()
+    rows = [
+        row
+        for row in rows
+        if luminate_year.release_on_year_board(
+            _row_get(row, "RELEASE_DATE"), y, latest=latest
+        )
+    ]
     items: List[dict] = []
     forecast_ok = 0
     forecast_fallback = 0
+    try:
+        from model.amg_l3 import load_l3_map
+
+        l3_map = load_l3_map()
+    except Exception:
+        logger.exception("boot releases: AMG L3 map failed; level_3_distributor will be null")
+        l3_map = {}
 
     for i, row in enumerate(rows):
         rid = _row_get(row, "RELEASE_ID")
         if rid is None:
             continue
         rid_i = int(rid)
-        weekly = _weekly_from_release_forecasts(rid_i)
+        weekly = _weekly_from_release_forecasts(rid_i, year=y)
         has_forecast = any(str(w.get("data_type") or "") == "Forecast" for w in weekly)
         if has_forecast:
             forecast_ok += 1
         else:
             forecast_fallback += 1
-        items.append(release_boot_item_from_row(row, weekly=weekly))
+        items.append(release_boot_item_from_row(row, weekly=weekly, l3_map=l3_map))
         if (i + 1) % 25 == 0:
             logger.info(
                 "boot releases: progress %d/%d (with_forecast=%d fallback=%d)",
@@ -451,16 +529,111 @@ def build_ppr_section() -> dict:
         }
 
 
-def build_boot_payload() -> dict:
+def build_boot_payload(year: Optional[int] = None) -> dict:
     return {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "version": BOOT_VERSION,
         "ui": UI_CONTRACT,
-        "streaming": build_streaming_section(),
-        "marketshare": build_marketshare_section(),
-        "releases": build_releases_section(),
+        "streaming": build_streaming_section(year=year),
+        "marketshare": build_marketshare_section(year=year),
+        "releases": build_releases_section(year=year),
         "ppr": build_ppr_section(),
     }
+
+
+def boot_payload_for_requested_year(year: int) -> dict:
+    """
+    Explicit ``year=`` on GET /v1/boot.json is the archive tab for that
+    Luminate YEAR, even when it is still the live YEAR.
+
+    Completed years assemble pie + year_releases from freeze CSVs and
+    75k from live SQLite street-year filter. There is no frozen boot.json.
+    The live YEAR overlays the existing boot.json snapshot (keeps weekly
+    curves; does not re-run 75k inject) and adds chart_year / year_releases
+    plus a YEAR-street filter on releases.
+    """
+    import luminate_year
+
+    y = int(year)
+    latest = luminate_year.latest_year()
+    if y != latest:
+        return build_boot_payload(year=y)
+    return _archive_overlay_live_snapshot(y)
+
+
+def stamp_live_boot_year_meta(payload: dict) -> dict:
+    """
+    Live GET /v1/boot.json is the on-disk snapshot (no 75k re-inject).
+    Stamp chart_year / available_years / year_releases so the archive tab
+    can use live boot while 2026 is still latest. Does not filter releases.
+    """
+    import luminate_year
+    import model_handler
+
+    y = luminate_year.latest_year()
+    ms = dict(payload.get("marketshare") or {})
+    ms["chart_year"] = y
+    ms["available_years"] = luminate_year.available_years()
+    try:
+        ms["year_releases"] = model_handler.get_year_impact_releases(year=y)
+    except Exception:
+        logger.exception("live boot: year_releases stamp failed")
+        if not isinstance(ms.get("year_releases"), dict):
+            ms["year_releases"] = {"year": y, "count": 0, "releases": []}
+    try:
+        ms["wrapped"] = model_handler.get_year_wrapped(year=y)
+    except Exception:
+        logger.exception("live boot: wrapped stamp failed")
+        if not isinstance(ms.get("wrapped"), dict):
+            ms["wrapped"] = {"year": y, "slides": [], "finalized": False}
+    payload["marketshare"] = ms
+    return payload
+
+
+def _archive_overlay_live_snapshot(year: int) -> dict:
+    import luminate_year
+    import model_handler
+
+    y = int(year)
+    body = load_boot_json_bytes()
+    if body is None:
+        return build_boot_payload(year=y)
+    payload = json.loads(body)
+    ms = dict(payload.get("marketshare") or {})
+    ms["chart_year"] = y
+    ms["available_years"] = luminate_year.available_years()
+    try:
+        ms["year_releases"] = model_handler.get_year_impact_releases(year=y)
+    except Exception:
+        logger.exception("archive overlay: year_releases failed")
+        ms["year_releases"] = {"year": y, "count": 0, "releases": []}
+    try:
+        ms["wrapped"] = model_handler.get_year_wrapped(year=y)
+    except Exception:
+        logger.exception("archive overlay: wrapped failed")
+        ms["wrapped"] = {"year": y, "slides": [], "finalized": False}
+    payload["marketshare"] = ms
+
+    rel = dict(payload.get("releases") or {})
+    items = [
+        it
+        for it in (rel.get("items") or [])
+        if luminate_year.year_of_street(it.get("release_date")) == y
+    ]
+    rel["items"] = items
+    rel["count"] = len(items)
+    payload["releases"] = rel
+
+    streaming = dict(payload.get("streaming") or {})
+    srel = [
+        r
+        for r in (streaming.get("releases") or [])
+        if luminate_year.year_of_street(r.get("RELEASE_DATE") or r.get("release_date")) == y
+    ]
+    streaming["releases"] = srel
+    streaming["count"] = len(srel)
+    payload["streaming"] = streaming
+    return payload
 
 
 def _write_boot_payload(payload: dict) -> dict:
@@ -495,6 +668,56 @@ def _write_boot_payload(payload: dict) -> dict:
         "s3_uri": s3_uri,
         "bytes": len(body_bytes),
     }
+
+
+def patch_boot_json_release_labels(updates: Dict[str, str]) -> dict:
+    """
+    Rewrite ``releases.items[].label_name`` for given MRELG_IDs without
+    rebuilding forecast curves. Used after owner recheck so the AE popup
+    matches weekly_albums. No-op if boot.json is missing.
+    """
+    path = boot_json_local_path()
+    if not path.is_file():
+        logger.warning("patch_boot_json_release_labels: boot.json missing; skip")
+        return {"ok": False, "patched": False, "reason": "boot.json missing"}
+    mapped = {
+        str(k or "").strip(): str(v or "").strip()
+        for k, v in (updates or {}).items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
+    if not mapped:
+        return {"ok": True, "patched": False, "reason": "empty updates"}
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.exception("patch_boot_json_release_labels: failed to read boot.json")
+        return {"ok": False, "patched": False, "reason": str(e)}
+
+    n = 0
+    rel = payload.get("releases") or {}
+    items = rel.get("items") or []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("mrelg_id") or item.get("MRELG_ID") or "").strip()
+        new_lab = mapped.get(mid)
+        if not new_lab:
+            continue
+        if str(item.get("label_name") or "").strip() != new_lab:
+            item["label_name"] = new_lab
+            n += 1
+
+    if n == 0:
+        return {"ok": True, "patched": False, "matched": 0}
+
+    payload["release_labels_patched_at"] = datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    written = _write_boot_payload(payload)
+    summary = {"ok": True, "patched": True, "matched": n, **written}
+    logger.info("patch_boot_json_release_labels: %s", summary)
+    return summary
 
 
 def patch_boot_json_ppr() -> dict:
@@ -586,6 +809,8 @@ def export_boot_json_snapshot() -> dict:
         "releases_actual_only_fallback": releases.get("actual_only_fallback", 0),
         "marketshare_actuals": len(ms.get("actuals") or []),
         "marketshare_weekly": len(ms.get("weekly") or []),
+        "marketshare_amg_l3": len(ms.get("amg_l3") or []),
+        "marketshare_year_releases": (ms.get("year_releases") or {}).get("count", 0),
         "ppr_count": ppr.get("count", 0),
         "elapsed_sec": round((datetime.now(timezone.utc) - t0).total_seconds(), 2),
     }

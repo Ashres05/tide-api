@@ -42,7 +42,10 @@ curl -s http://127.0.0.1:8000/v1/jobs/<job_id>
    export failure fails the job.
 3. (optional) parquet refresh — only with `force_refresh_parquets=true`
 4. `refresh_data` (CSV-only) — pulls marketshare CSVs and retrains LGBM /
-   Prophet / spike / `df_full`
+   Prophet / spike / `df_full`. After CSV pull, if `current_data_all` YEAR
+   has advanced (first 2027 week), write-once freeze of that completed
+   year's pie actuals, archive highlights + AE weeklies, and AMG Wrapped.
+   Does **not** freeze `boot.json`.
 5. `backfill_releases` — new Luminate releases into SQLite + metrics
 6. S3 push + **second boot export** — marketshare and expected-release
    curves in `boot.json` match the new CSVs
@@ -53,6 +56,8 @@ They run as a daily street-date delta (no day-2 streams):
 (07:00 UTC, skips Monday). Catch-up uses `since_date=YYYY-MM-DD`.
 
 Crontab (this host): `0 15 * * 1 …/api_refresh_s3.sh` → Monday 15:00 UTC.
+On success the wrapper restarts `tide-api` (drops trainer RAM). `SKIP_RESTART=1`
+to poll without recycling.
 
 On success the in-process forecast engine cache is invalidated so subsequent
 `/v1/marketshare/*` and `/v1/releases/*/weekly` calls see the fresh models.
@@ -79,14 +84,27 @@ running — the cron should treat this as "already in progress" and move on.
 
 `/v1/releases`, `/v1/releases/{id}`, `/v1/releases/{id}/weekly`,
 `/v1/marketshare/actuals`, `/v1/marketshare/weekly`,
+`/v1/marketshare/weekly_amg_l3`, `/v1/boot.json`,
 `/v1/marketshare/attribution` (see below),
+`/v1/marketshare/year_releases`, `/v1/marketshare/wrapped`,
 `/v1/releases/{id}/global_streaming`.
+
+Luminate `YEAR` (not calendar `week.year`): omit `year` for the live board
+(max YEAR in `current_data_all`). `year=2026` is the archive tab on
+`/v1/marketshare/actuals`, `/weekly`, `/weekly_amg_l3`, `/v1/boot.json`,
+`/v1/marketshare/year_releases`, `/v1/marketshare/wrapped`, and
+`/v1/releases`.
 
 ### Weekly share attribution
 
 `GET /v1/marketshare/attribution` explains why AMG Current-US share moved
 this Luminate week: inverted-market decomp, dual-gate titles (mover or
 anchor), eight panel `owners` cards, and a driver-aware `ui.headline`.
+`amg_up` / `own_up` (and the down pair) are rewritten at serve time when
+no same-sign subject mover cleared 25 bp. `ui.headline` cannot say “title
+gains” from a down-anchor. `ui.driver` stays a token the dashboard already
+renders (`held` when share rose on a smaller market) — never `mix`, which
+the frontend maps to “Unavailable for this week”.
 
 Full contract, locked τ, coverage rules, and frontend layout:
 [docs/change-attribution.md](docs/change-attribution.md).

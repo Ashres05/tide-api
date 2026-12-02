@@ -66,6 +66,29 @@ LEGACY_ALIST_CSV: str = "alist_75k.csv"
 LEGACY_BIGRELEASE_CSV: str = "bigreleaseflag_75k.csv"
 
 
+def pie_owner_from_distributors(
+    level_2: str | None,
+    level_3: str | None = None,
+) -> str:
+    """Map Luminate L2/L3 to the pie owner-of-record string.
+
+    IGA and CMG stay level_3. Legacy Interscope/Geffen/A&M maps to IGA.
+    Atlantic Records rolls to Atlantic Music Group. Unknown L2 is returned
+    as-is (75k inject then uses Other). Keep this CASE in lockstep with
+    query_release_backfill.sql / query_expected_release_owners.sql /
+    query_attribution_mrelg_weekly.sql.
+    """
+    l3 = (level_3 or "").strip()
+    l2 = (level_2 or "").strip()
+    if l3 in ("IGA", "CMG"):
+        return l3
+    if l2 == "Interscope/Geffen/A&M":
+        return "IGA"
+    if l2 in ("Atlantic Music Group", "Atlantic Records"):
+        return "Atlantic Music Group"
+    return l2
+
+
 def label_alist_pairs() -> List[Tuple[str, str]]:
     """(canonical LABEL_NAME, alist column) in TARGET_LABELS order."""
     return [(lab, ALIST_VOL_COLS[lab]) for lab in TARGET_LABELS]

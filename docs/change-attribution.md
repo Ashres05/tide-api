@@ -90,9 +90,35 @@ AMG week `driver` (also `ui.driver`):
 | `mix` | Own vs market effects mixed |
 | `na` | Not enough lag to classify (first week in the series) |
 
+`classify_driver` uses owner totals only. A week can be `amg_up` from AMG
+AE while every *named* AMG title is a down-anchor under τΔ 25 bp (week of
+2026-10-22: Octane −2 pie bp, no AMG mover). At serve time
+`reconcile_own_driver` rewrites those weeks internally to `diffuse` when
+the dual gate named **no same-sign subject mover**. `ui.headline` becomes
+“{label} share rose on many small titles” (plus “; the market also faded”
+when `d_market_ae < 0`). Do not append “none cleared 25 bp” — residual
+titles are listed.
+
+Do **not** publish `ui.driver = mix`. Mix has never occurred in the CSV
+(0/80 weeks). The dashboard keys copy off `ui.driver` (it showed “AMG
+share rose on title gains”, not the API’s “AMG title gains”) and maps
+unknown / mix to **“Unavailable for this week”**. Residual weeks publish
+`held` when share rose on a smaller market, otherwise the classified
+token.
+
+On those residual weeks, serve-time fill adds **every same-sign AMG
+title** still in the Current window (MRELG first sale within 18 months)
+from the floor CSV, tagged `gate=residual`. They go in Lead. Opposite-sign
+anchors (e.g. Octane −2 bp) stay in Also. τΔ 25 bp is not lowered. Catalog
+titles outside the Current cut are not pulled. CSVs are not rewritten.
+
 Non-AMG owner cards use `own_up` / `own_down` in place of `amg_up` /
 `amg_down`. Headlines are filled server-side (`ui.headline` for AMG,
-`owners[].headline` per label).
+`owners[].headline` per label). `other_up` on an owner card is only kept
+when Other’s pie growth is actually why that label’s share fell. If the
+label’s own AE drop dominates (`|own_effect| ≥ |market_effect|`), serve
+time rewrites to `own_down` — IGA 2026-10-22 was −50 bp on −28k AE, not
+because Fontaines grew Other.
 
 ## `GET /v1/marketshare/attribution`
 
@@ -106,7 +132,7 @@ describe the full Current-US pie.
 
 | Param | Values |
 | --- | --- |
-| `week_ending_date` | `YYYY-MM-DD` Thursday; omit = latest complete week |
+| `week_ending_date` | `YYYY-MM-DD` Thursday; omit = latest complete week. Dates after the last Actual (pie Forecast weeks) clamp to that Actual. |
 | `owner_label` | exact panel name |
 | `in_panel` | `true` = eight labels, `false` = Other |
 | `is_amg` | `true` = AMG titles only |
@@ -199,6 +225,35 @@ Lead / Also headers follow `ui.driver`:
 | `other_up` | Outside the eight, grew the market | Rest named this week |
 | `market_down` | Titles that faded | Rest named this week |
 | `mix`, `na` | Biggest moves this week | Rest named this week |
+
+When the week is a **residual rewrite** (no same-sign subject mover),
+`ui.driver` is `held` (or the classified token) so the dashboard still
+renders. Lead is the residual same-sign titles (`gate=residual`). Do not
+put a down-anchor in Lead under an “up” headline. Point the UI at
+`ui.headline` rather than a local driver→copy map. Gate chips: treat
+`residual` as a quiet “under 25 bp” row, not Moved / Held the line.
+
+## Residual fill (not built)
+
+Dragging in titles under 25 bp when they explain the owner’s Δ is a
+separate change. The floor CSV already has them (≥ 2,500 AE); `apply_gate`
+drops anything that is neither mover nor anchor. τΔ 25 bp of the Current-US
+pie is ~10–12k ΔAE — often larger than the owner’s whole week move, so
+`n_movers` can be 0 even when AMG AE is up.
+
+Week of 2026-10-22 (replay against the floor CSV, same grain as today’s
+named titles): τΔ ≈ 11.9k ΔAE; AMG +12.7k; 30 AMG titles moved up, all
+under 8 pie bp. Top 3 (Slayyyter / TATE MCRAE / PinkPantheress) cover
+~63% of that +Δ; top 5 ~80%. Cap Also at 5–8 residual rows.
+
+| Approach | Effort | Notes |
+| --- | --- | --- |
+| Serve-time residual fill from `attribution_mrelg_weekly.csv` | ~0.5–1 day | Rank same-sign subject titles by \|ΔAE\|, take top N (cap 5–8) or until named \|ΔAE\| covers ~50% of owner Δ, tag `gate=residual`. No Snowflake. Same MRELG-floor grain as dual-gate today (not MR Current-age). |
+| Lower AMG-only τΔ (e.g. 10 bp) | ~2–4 hours code + calibration replay | 10 bp ≈ 4.7k AE that week — still misses the actual +1–3k titles; noisier AMG lists on other weeks. |
+| Per-owner τΔ (25 bp of *that owner’s* AE) | 1–2 days | AMG 25 bp of ~426k AE ≈ 1.1k ΔAE. Recalibrate every panel label. Out of scope today. |
+
+Do not lower the global 25 bp gate just to fill residual weeks. Residual
+fill is the right follow-on if we want those titles named.
 
 ## Pipeline and deploy
 
